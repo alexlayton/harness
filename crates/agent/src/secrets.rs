@@ -274,6 +274,15 @@ impl SecretMasker {
                         provider: provider.clone(),
                         data: data.clone(),
                     }),
+                    // Image bytes pass through; only the model-written
+                    // description is text that could echo a secret.
+                    Content::Image(image) => Some(Content::Image(llm::ImageData {
+                        description: image
+                            .description
+                            .as_deref()
+                            .map(|text| self.mask_text(text)),
+                        ..image.clone()
+                    })),
                     Content::ToolCall(call) => Some(Content::ToolCall(self.mask_tool_call(call))),
                     Content::ToolResult {
                         tool_call_id,
