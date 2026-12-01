@@ -523,8 +523,8 @@ async fn execute_with_secret_policy(
         ToolOutput {
             content: "tool arguments were rejected because secret values and placeholders are not supported in JSON object keys".into(),
             is_error: true,
-            summary: "rejected secret-bearing argument key".into(),
-        }
+            summary: "rejected secret-bearing argument key".into(), images: Vec::new(),
+}
     } else if name == CODEMODE_TOOL_NAME && registry.codemode_enabled() {
         let cancel = notifications.cancel.clone();
         let executor =
@@ -683,6 +683,7 @@ where
                 content: content.to_owned(),
                 is_error: true,
                 summary: call_summary(&call.name, &call.arguments),
+                images: Vec::new(),
             };
             let state = CallState::Cancelled { launched };
             hooks.finished(call, &output, started, state);
@@ -815,6 +816,7 @@ impl Agent {
                             content: "cancelled".into(),
                             is_error: true,
                             summary: call_summary(&call.name, &call.arguments),
+                            images: Vec::new(),
                         };
                         hooks.finished(
                             call,
@@ -935,6 +937,7 @@ mod tests {
                 content: args["label"].as_str().unwrap_or_default().to_owned(),
                 is_error: false,
                 summary: "test".into(),
+                images: Vec::new(),
             }
         }
     }
@@ -978,6 +981,7 @@ mod tests {
                     content: args["value"].as_str().unwrap().into(),
                     is_error: false,
                     summary: args["value"].as_str().unwrap().into(),
+                    images: Vec::new(),
                 }
             }
         }
@@ -1160,6 +1164,7 @@ mod tests {
                         content: "first".into(),
                         is_error: false,
                         summary: "gated".into(),
+                        images: Vec::new(),
                     }
                 } else {
                     // Park until the batch token is cancelled; the drop

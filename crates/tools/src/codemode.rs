@@ -669,6 +669,7 @@ impl Codemode {
                 content,
                 is_error: false,
                 summary,
+                images: Vec::new(),
             },
             Err(error) => failure(
                 &format_error(&error, &audit, &salvaged, &printed_for_error),
@@ -914,6 +915,7 @@ fn failure(content: &str, summary: String) -> ToolOutput {
         content: content.into(),
         is_error: true,
         summary,
+        images: Vec::new(),
     }
 }
 

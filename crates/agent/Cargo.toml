@@ -7,8 +7,6 @@ publish.workspace = true
 [dependencies]
 compact.workspace = true
 anyhow = "1"
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 async-trait = "0.1"
 futures-util = "0.3"
 llm.workspace = true
@@ -21,5 +19,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 
 [dev-dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 session = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"

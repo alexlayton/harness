@@ -5,6 +5,7 @@ mod edit;
 pub mod file_mutation;
 mod find;
 mod grep;
+pub mod image;
 mod multigrep;
 mod outline;
 #[cfg(target_os = "linux")]
@@ -117,6 +118,10 @@ pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub summary: String,
+    /// Images the model should see alongside `content`. They are attached to
+    /// the tool result, never rendered into the text, and are downgraded to
+    /// descriptions for text-only models like prompt images.
+    pub images: Vec<llm::ImageData>,
 }
 
 /// Whether one tool invocation may run concurrently with other read-only

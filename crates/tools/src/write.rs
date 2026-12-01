@@ -135,6 +135,7 @@ impl Tool for WriteTool {
             content: format!("wrote {} bytes to {path}", content.len()),
             is_error: false,
             summary,
+            images: Vec::new(),
         }
     }
 }
@@ -144,6 +145,7 @@ fn error(summary: &str, content: &str) -> ToolOutput {
         content: content.to_owned(),
         is_error: true,
         summary: summary.to_owned(),
+        images: Vec::new(),
     }
 }
 

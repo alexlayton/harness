@@ -675,6 +675,7 @@ mod tests {
                 content: "done".into(),
                 is_error: false,
                 summary: "edit".into(),
+                images: Vec::new(),
             }
         }
     }

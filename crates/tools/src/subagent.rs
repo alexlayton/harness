@@ -223,6 +223,7 @@ impl Tool for SubagentTool {
                     content: message,
                     is_error: true,
                     summary: SUBAGENT_TOOL_NAME.to_owned(),
+                    images: Vec::new(),
                 };
             }
         };
@@ -233,6 +234,7 @@ impl Tool for SubagentTool {
                 content: mode.unwrap_err(),
                 is_error: true,
                 summary: SUBAGENT_TOOL_NAME.to_owned(),
+                images: Vec::new(),
             };
         };
         let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) else {
@@ -240,6 +242,7 @@ impl Tool for SubagentTool {
                 content: "`prompt` must be a non-empty string".to_owned(),
                 is_error: true,
                 summary: SUBAGENT_TOOL_NAME.to_owned(),
+                images: Vec::new(),
             };
         };
         let summary = preview(description, Some(prompt));
@@ -255,11 +258,13 @@ impl Tool for SubagentTool {
                 content: report,
                 is_error: false,
                 summary,
+                images: Vec::new(),
             },
             Err(error) => ToolOutput {
                 content: format!("subagent failed: {error}"),
                 is_error: true,
                 summary,
+                images: Vec::new(),
             },
         }
     }

@@ -149,6 +149,7 @@ fn run_code(code: String) -> ToolOutput {
                 content: bounded.finish(),
                 is_error: false,
                 summary: "python".into(),
+                images: Vec::new(),
             }
         }
         Err(err) => {
@@ -161,6 +162,7 @@ fn run_code(code: String) -> ToolOutput {
                 content: bounded.finish(),
                 is_error: true,
                 summary: "python".into(),
+                images: Vec::new(),
             }
         }
     }
@@ -214,6 +216,7 @@ fn error_with_summary(message: &str, summary: String) -> ToolOutput {
         content: message.into(),
         is_error: true,
         summary,
+        images: Vec::new(),
     }
 }
 

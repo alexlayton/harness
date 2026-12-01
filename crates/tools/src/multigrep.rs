@@ -129,6 +129,7 @@ impl Tool for MultiGrepTool {
                 content: format_grep_output(raw, "the requested literals", limit, MAX_GREP_LIMIT),
                 is_error: false,
                 summary,
+                images: Vec::new(),
             },
             Err(message) => error(&summary, &message),
         }
@@ -140,6 +141,7 @@ fn error(summary: &str, content: &str) -> ToolOutput {
         content: content.to_owned(),
         is_error: true,
         summary: summary.to_owned(),
+        images: Vec::new(),
     }
 }
 

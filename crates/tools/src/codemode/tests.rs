@@ -32,6 +32,7 @@ impl Tool for Echo {
             content: args.to_string(),
             summary: "echo".into(),
             is_error: false,
+            images: Vec::new(),
         }
     }
 
@@ -540,6 +541,7 @@ impl CodemodeExecutor for LogExecutor {
                 content: args.to_string(),
                 summary: "echo".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             None,
         )

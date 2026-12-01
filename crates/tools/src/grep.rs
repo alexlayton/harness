@@ -146,6 +146,7 @@ impl Tool for GrepTool {
                     content,
                     is_error: false,
                     summary,
+                    images: Vec::new(),
                 }
             }
             Err(message) => error(&summary, &message),
@@ -158,6 +159,7 @@ fn error(summary: &str, content: &str) -> ToolOutput {
         content: content.to_owned(),
         is_error: true,
         summary: summary.to_owned(),
+        images: Vec::new(),
     }
 }
 

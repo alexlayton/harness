@@ -315,6 +315,7 @@ impl ToolRegistry {
                 content: "codemode tool unavailable or workflow cancelled".into(),
                 is_error: true,
                 summary: name.into(),
+                images: Vec::new(),
             },
             None,
         )
@@ -333,6 +334,7 @@ impl ToolRegistry {
             content: "codemode disabled or workflow cancelled before execution".into(),
             is_error: true,
             summary: super::codemode::summary(&args),
+            images: Vec::new(),
         };
         let Some(mode) = &self.codemode else {
             return denied();
@@ -442,14 +444,15 @@ impl ToolRegistry {
             return ToolOutput {
                 content: "python is replaced by codemode while codemode is enabled; run calculations directly in codemode".into(),
                 is_error: true,
-                summary: name.into(),
-            };
+                summary: name.into(), images: Vec::new(),
+};
         }
         if self.hidden_by_codemode(name) {
             return ToolOutput {
                 content: "tool is available inside codemode only".into(),
                 is_error: true,
                 summary: name.into(),
+                images: Vec::new(),
             };
         }
         let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
@@ -457,6 +460,7 @@ impl ToolRegistry {
                 content: format!("unknown tool: {name}"),
                 is_error: true,
                 summary: name.to_owned(),
+                images: Vec::new(),
             };
         };
         if tool.tool.concurrency(&args) == super::Concurrency::ReadOnly {
@@ -476,6 +480,7 @@ impl ToolRegistry {
             content: "cancelled before workspace execution".into(),
             is_error: true,
             summary: super::call_summary(name, &args),
+            images: Vec::new(),
         };
         if cancel.is_cancelled() {
             return cancelled();
@@ -595,6 +600,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 summary: self.name.into(),
+                images: Vec::new(),
             }
         }
     }
@@ -645,6 +651,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 summary: "block".into(),
+                images: Vec::new(),
             }
         }
     }

@@ -409,6 +409,7 @@ impl McpTool {
             content: crate::output::cap_display(self.redactions.apply(&message.to_string())),
             is_error: true,
             summary: self.summary(),
+            images: Vec::new(),
         }
     }
 }
@@ -418,6 +419,7 @@ fn execution_output(result: CallToolResult, summary: String) -> (ToolOutput, Opt
         content: flatten(&result),
         is_error: result.is_error.unwrap_or(false),
         summary,
+        images: Vec::new(),
     };
     let structured = result.structured_content.filter(|value| {
         // Check compact JSON size with a fixed sink. Oversized values are

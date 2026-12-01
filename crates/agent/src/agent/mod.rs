@@ -1137,6 +1137,7 @@ mod tests {
                     content: value.clone(),
                     is_error: false,
                     summary: value,
+                    images: Vec::new(),
                 }
             }
         }
@@ -1940,6 +1941,7 @@ done
                 content: format!("{} done", self.name),
                 is_error: false,
                 summary: self.name.into(),
+                images: Vec::new(),
             }
         }
     }
@@ -1988,6 +1990,7 @@ done
                 content: "gated done".into(),
                 is_error: false,
                 summary: "gate".into(),
+                images: Vec::new(),
             }
         }
     }
