@@ -392,6 +392,27 @@ is bounded. Keep it off for tasks that need strong reasoning during
 implementation, such as subtle concurrency or lifecycle changes. ACP sessions
 do not arm prewalk.
 
+## Images
+
+Name an image file in a prompt (`@shot.png`, a pasted or dragged path, or a
+relative or absolute path) and Harness attaches it. A path counts only when the
+file exists and its contents are PNG, JPEG, GIF, or WebP. Large images are
+shrunk to at most 2000 px on the longest edge and about 4.5 MB.
+
+If the active model reads images, it receives them directly. Otherwise set a
+vision model to describe each image once; the description is saved with the
+image and reused:
+
+```toml
+[vision]
+model = "anthropic-claude:claude-sonnet-4-5"   # [<provider>:]<model>
+```
+
+With a text-only model and no `[vision].model`, a prompt that contains an image
+is rejected and nothing is sent or saved. Custom providers must opt in with
+`images = true`, because local servers do not advertise what their models
+accept.
+
 ## Compaction
 
 Harness automatically summarizes older context when token pressure reaches a

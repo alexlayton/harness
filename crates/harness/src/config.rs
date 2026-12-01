@@ -207,6 +207,24 @@ pub struct CodemodeConfig {
     pub tools: Vec<String>,
 }
 
+/// Image description settings parsed from `[vision]`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VisionConfig {
+    /// Model that describes prompt images when the active model cannot read
+    /// them, as `[<provider>:]<model>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl VisionConfig {
+    fn validate(&self, providers: &BTreeMap<String, CustomProviderConfig>) -> Result<()> {
+        if let Some(model) = &self.model {
+            parse_prewalk_target(model, providers).context("[vision].model")?;
+        }
+        Ok(())
+    }
+}
+
 /// One-shot planning-to-implementation handoff settings parsed from `[prewalk]`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrewalkConfig {
@@ -497,6 +515,9 @@ pub struct FileConfig {
     /// Prewalk handoff settings (`[prewalk]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prewalk: Option<PrewalkConfig>,
+    /// Vision model settings (`[vision]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionConfig>,
     /// User-defined providers (`[providers.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, CustomProviderConfig>,
@@ -523,6 +544,7 @@ impl PartialEq for FileConfig {
             && self.trust_workspace_config == other.trust_workspace_config
             && self.tui == other.tui
             && self.prewalk == other.prewalk
+            && self.vision == other.vision
             && self.providers == other.providers
             && self.extra == other.extra
     }
@@ -744,6 +766,9 @@ impl FileConfig {
         }
         if let Some(prewalk) = &self.prewalk {
             prewalk.validate(&self.providers)?;
+        }
+        if let Some(vision) = &self.vision {
+            vision.validate(&self.providers)?;
         }
         for (name, provider) in &self.providers {
             provider.validate(name)?;
@@ -1496,6 +1521,8 @@ pub struct Config {
     pub program_status: bool,
     /// Prewalk preference, target, and explicit startup request.
     pub prewalk: PrewalkPolicy,
+    /// Model that describes prompt images for text-only models.
+    pub vision: Option<agent::VisionTarget>,
     /// The Copilot credential handle loaded once during resolution. Startup
     /// used to construct `CopilotAuth::from_default()` twice — once for the
     /// entitled-model default inside `resolve`, again in `main` — reading and
@@ -1731,6 +1758,17 @@ impl Config {
                 "provider and model names cannot contain a configured secret"
             ));
         }
+        let vision = file
+            .vision
+            .as_ref()
+            .and_then(|vision| vision.model.as_deref())
+            .map(|value| {
+                parse_prewalk_target(value, &file.providers).map(|target| agent::VisionTarget {
+                    provider: target.provider,
+                    model: target.model,
+                })
+            })
+            .transpose()?;
         let prewalk = PrewalkPolicy {
             enabled: file.prewalk.as_ref().is_some_and(|prewalk| prewalk.enabled),
             target: cli
@@ -1800,6 +1838,7 @@ impl Config {
             tui_minimal: file.tui.as_ref().is_some_and(|tui| tui.minimal),
             program_status: file.program_status.unwrap_or(true),
             prewalk,
+            vision,
             // Only the process-wide [`Config::resolve`] loads credentials;
             // the testable forms never touch auth.json.
             copilot_auth: None,
@@ -2361,6 +2400,7 @@ mod tests {
             tui: Some(TuiConfig { minimal: true }),
             trust_workspace_config: true,
             prewalk: None,
+            vision: None,
             providers: [(
                 "lmstudio".to_owned(),
                 CustomProviderConfig {
