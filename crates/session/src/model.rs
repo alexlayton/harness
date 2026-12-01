@@ -280,6 +280,35 @@ pub enum StoredContent {
     },
 }
 
+/// Serializable form of an `llm::ImageData`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredImage {
+    pub media_type: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl From<&llm::ImageData> for StoredImage {
+    fn from(image: &llm::ImageData) -> Self {
+        Self {
+            media_type: image.media_type.clone(),
+            data: image.data.clone(),
+            description: image.description.clone(),
+        }
+    }
+}
+
+impl From<StoredImage> for llm::ImageData {
+    fn from(image: StoredImage) -> Self {
+        Self {
+            media_type: image.media_type,
+            data: image.data,
+            description: image.description,
+        }
+    }
+}
+
 /// Serializable form of an `llm::Message`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredMessage {
@@ -438,6 +467,13 @@ pub enum SessionEvent {
         is_error: bool,
         tool_name: Option<String>,
     },
+    /// Images a tool returned alongside the `ToolResult` with the same id.
+    /// A separate event keeps the existing `tool_result` record unchanged, so
+    /// older logs and older readers (which retain it as unknown) stay valid.
+    ToolImages {
+        tool_call_id: String,
+        images: Vec<StoredImage>,
+    },
     CompactionSummary {
         summary: String,
         /// All events at or before this sequence are represented by `summary`
@@ -496,6 +532,9 @@ impl SessionEvent {
                 content.clone(),
                 *is_error,
             )],
+            // Images only make sense attached to their result, which
+            // `Session::context_messages` does; alone they produce nothing.
+            Self::ToolImages { .. } => Vec::new(),
             Self::CompactionSummary { summary, .. } => vec![Message::user(format!(
                 "[Generated session summary — not verbatim user text]\n{summary}"
             ))],
@@ -515,6 +554,7 @@ impl SessionEvent {
             Self::Reasoning { .. } => "reasoning",
             Self::ToolCall { .. } => "tool_call",
             Self::ToolResult { .. } => "tool_result",
+            Self::ToolImages { .. } => "tool_images",
             Self::CompactionSummary { .. } => "compaction",
             Self::ModelChange { .. } => "model_change",
             Self::Usage { .. } => "usage",
@@ -912,6 +952,28 @@ pub fn context_messages(events: &[SessionEventRecord]) -> Vec<Message> {
                     content.clone(),
                     *is_error,
                 ));
+            }
+            SessionEvent::ToolImages {
+                tool_call_id,
+                images,
+            } => {
+                // Attach to the result just emitted for this call; if that
+                // result was dropped as invalid, the images go with it.
+                if let Some(Message {
+                    role: Role::Tool,
+                    content,
+                }) = messages.last_mut()
+                    && matches!(
+                        content.first(),
+                        Some(Content::ToolResult { tool_call_id: id, .. }) if id == tool_call_id
+                    )
+                {
+                    content.extend(
+                        images
+                            .iter()
+                            .map(|image| Content::Image(image.clone().into())),
+                    );
+                }
             }
             SessionEvent::CompactionSummary { summary, .. } => {
                 messages.push(Message::user(format!(
@@ -1356,6 +1418,7 @@ fn validate_record<T: ToolValidationState>(
         | SessionEvent::Usage { .. }
         | SessionEvent::MetadataChange { .. }
         | SessionEvent::Reasoning { .. }
+        | SessionEvent::ToolImages { .. }
         | SessionEvent::Unknown { .. } => {}
     }
     Ok(())
@@ -1596,6 +1659,8 @@ pub fn snapshot_entries(session: &Session) -> Vec<SessionSnapshotEntry> {
                     });
                 }
             }
+            // Images are model input; the UI snapshot shows the tool's text.
+            SessionEvent::ToolImages { .. } => {}
             SessionEvent::Reasoning { text } => {
                 if let Some(SessionSnapshotEntry::Assistant { reasoning, .. }) = entries.last_mut()
                 {
@@ -1756,6 +1821,38 @@ mod tests {
                 error: None,
             }
         );
+    }
+
+    #[test]
+    fn tool_images_attach_to_their_result_in_context() {
+        let mut session = Session::new(SessionMetadata::new("/workspace", None, None));
+        session.append(SessionEvent::ToolCall {
+            call: StoredToolCall {
+                id: "call-1".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "a.png" }),
+            },
+        });
+        session.append(SessionEvent::ToolResult {
+            tool_call_id: "call-1".into(),
+            content: "Read image".into(),
+            is_error: false,
+            tool_name: Some("read".into()),
+        });
+        session.append(SessionEvent::ToolImages {
+            tool_call_id: "call-1".into(),
+            images: vec![StoredImage {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                description: None,
+            }],
+        });
+        let messages = session.context_messages();
+        let tool = messages.last().unwrap();
+        assert_eq!(tool.role, Role::Tool);
+        assert!(matches!(tool.content[0], Content::ToolResult { .. }));
+        assert!(matches!(tool.content[1], Content::Image(_)));
+        assert_eq!(tool.content.len(), 2);
     }
 
     #[test]

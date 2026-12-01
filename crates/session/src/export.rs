@@ -152,6 +152,15 @@ pub fn export_transcript(session: &Session, destination: Option<&Path>) -> Resul
             SessionEvent::Error { message } => {
                 output.push_str(&format!("[Error: {message}]\n\n"));
             }
+            SessionEvent::ToolImages {
+                tool_call_id,
+                images,
+            } => {
+                output.push_str(&format!(
+                    "[{} image(s) attached to tool result {tool_call_id}]\n\n",
+                    images.len()
+                ));
+            }
             SessionEvent::Usage { .. }
             | SessionEvent::MetadataChange { .. }
             | SessionEvent::Unknown { .. } => {}
