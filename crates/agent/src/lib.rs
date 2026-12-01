@@ -2,6 +2,7 @@ pub mod agent;
 pub mod assembly;
 mod blocking;
 mod codemode;
+pub mod images;
 pub mod prompt;
 pub mod secrets;
 pub mod subagent;
