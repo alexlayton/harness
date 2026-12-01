@@ -208,6 +208,14 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                     .iter()
                     .filter_map(|content| match content {
                         Content::Text(text) => Some(json!({ "type": "text", "text": text })),
+                        Content::Image(image) => Some(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.media_type,
+                                "data": image.data,
+                            },
+                        })),
                         _ => None,
                     })
                     .collect();
@@ -226,6 +234,7 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                         })),
                         Content::Reasoning(_)
                         | Content::Opaque { .. }
+                        | Content::Image(_)
                         | Content::ToolResult { .. } => {}
                     }
                 }

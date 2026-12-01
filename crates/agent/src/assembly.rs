@@ -59,6 +59,7 @@ pub struct AgentBuilder {
     reloader: Option<crate::Reloader>,
     codemode: Option<Vec<String>>,
     prewalk: PrewalkSettings,
+    vision: Option<crate::VisionTarget>,
 }
 
 impl AgentBuilder {
@@ -88,6 +89,7 @@ impl AgentBuilder {
             reloader: None,
             codemode: None,
             prewalk: PrewalkSettings::default(),
+            vision: None,
         }
     }
 
@@ -137,6 +139,12 @@ impl AgentBuilder {
     /// Attach the resolved exact-value secret policy.
     pub fn with_secret_masker(mut self, secret_masker: Arc<SecretMasker>) -> Self {
         self.secret_masker = secret_masker;
+        self
+    }
+
+    /// Set the model that describes prompt images for text-only models.
+    pub fn with_vision_target(mut self, target: Option<crate::VisionTarget>) -> Self {
+        self.vision = target;
         self
     }
 
@@ -300,7 +308,8 @@ impl AgentBuilder {
             .with_subagent_limits(SubagentLimits {
                 max_concurrent: self.subagents.max_concurrent,
             })
-            .with_prewalk(self.prewalk);
+            .with_prewalk(self.prewalk)
+            .with_vision_target(self.vision);
         if let Some(factory) = self.provider_factory {
             agent = agent.with_provider_factory(factory);
         }

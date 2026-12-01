@@ -147,6 +147,23 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<(), TurnError> {
         let user_text = self.secret_masker.mask_text(&user_text);
+        // Detect images before anything is persisted so a rejected prompt
+        // leaves the session untouched.
+        let image_content = {
+            let (text, root) = (user_text.clone(), self.tools.workspace_root().to_path_buf());
+            let found = tokio::task::spawn_blocking(move || {
+                crate::images::extract_prompt_images(&text, &root)
+            })
+            .await
+            .unwrap_or_default();
+            match self
+                .attach_prompt_images(&user_text, found, events, cancel)
+                .await?
+            {
+                Some(content) => content,
+                None => return Ok(()),
+            }
+        };
         // Pre-turn auto-compaction trigger: run *before* the request is built
         // (never mid-stream), so provider-history validity is trivial. Exact
         // context from the last request when available, plus the new message
@@ -183,7 +200,8 @@ impl Agent {
         // Notes from the previous turn survived the pre-turn rebuild above;
         // from here on they are ordinary history until the next rebuild.
         self.ephemeral_notes.clear();
-        let user_message = Message::user(user_text);
+        let mut user_message = Message::user(user_text);
+        user_message.content.extend(image_content);
         self.persist_user_message(&user_message, events)?;
         self.history.push(user_message.clone());
         let mut recoveries = Recoveries::default();
@@ -201,7 +219,13 @@ impl Agent {
             let request = CompletionRequest {
                 model: self.model.clone(),
                 system: Some(system),
-                messages: self.history.clone(),
+                // Stored history keeps real images; a text-only model sees
+                // their descriptions or placeholders instead.
+                messages: if self.provider.supports_images(&self.model) {
+                    self.history.clone()
+                } else {
+                    llm::downgrade_images(&self.history)
+                },
                 tools: tool_snapshot.definitions,
                 max_tokens: None,
                 temperature: None,

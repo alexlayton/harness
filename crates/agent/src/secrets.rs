@@ -274,6 +274,15 @@ impl SecretMasker {
                         provider: provider.clone(),
                         data: data.clone(),
                     }),
+                    // Image bytes pass through; only the model-written
+                    // description is text that could echo a secret.
+                    Content::Image(image) => Some(Content::Image(llm::ImageData {
+                        description: image
+                            .description
+                            .as_deref()
+                            .map(|text| self.mask_text(text)),
+                        ..image.clone()
+                    })),
                     Content::ToolCall(call) => Some(Content::ToolCall(self.mask_tool_call(call))),
                     Content::ToolResult {
                         tool_call_id,
@@ -580,6 +589,10 @@ impl Provider for MaskingProvider {
 
     fn context_window_hint(&self) -> Option<u64> {
         self.inner.context_window_hint()
+    }
+
+    fn supports_images(&self, model: &str) -> bool {
+        self.inner.supports_images(model)
     }
 
     async fn subscription_usage(&self) -> Result<Option<SubscriptionUsage>, LlmError> {

@@ -462,6 +462,7 @@ async fn run_application(
         .with_mcp_servers(config.mcp_servers.clone())
         .with_session(session_store, session)
         .with_prewalk(config.prewalk.settings(cli.resume.is_some())?)
+        .with_vision_target(config.vision.clone())
         .with_provider_factory(provider_factory)
         .with_reloader({
             // Re-resolves from disk with the launch flags, so `--model` and

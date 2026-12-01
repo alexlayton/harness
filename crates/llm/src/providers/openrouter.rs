@@ -26,6 +26,12 @@ impl Provider for OpenRouterProvider {
         "openrouter"
     }
 
+    /// Unlisted models are treated as text-only rather than risking a
+    /// provider error on an image.
+    fn supports_images(&self, model: &str) -> bool {
+        crate::catalog::model_accepts_images(crate::catalog::OPENROUTER, model).unwrap_or(false)
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
         self.chat.stream(req).await
     }

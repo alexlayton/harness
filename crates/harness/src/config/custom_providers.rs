@@ -38,6 +38,10 @@ pub struct CustomProviderConfig {
     /// without this compaction could start too late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Whether the endpoint's models accept image input. Local servers do
+    /// not advertise modalities, so this is opt-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub images: bool,
     /// Literal headers sent with every request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -192,13 +196,16 @@ pub(super) fn build_custom_provider(
         headers.insert(header, value);
     }
     Ok(match config.kind {
-        CustomProviderKind::OpenAiCompatible => Arc::new(OpenAiCompatibleProvider::new(
-            name,
-            &config.base_url,
-            api_key,
-            headers,
-            config.context_window,
-        )),
+        CustomProviderKind::OpenAiCompatible => Arc::new(
+            OpenAiCompatibleProvider::new(
+                name,
+                &config.base_url,
+                api_key,
+                headers,
+                config.context_window,
+            )
+            .with_images(config.images),
+        ),
     })
 }
 

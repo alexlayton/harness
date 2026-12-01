@@ -269,6 +269,15 @@ pub enum StoredContent {
         #[serde(default)]
         is_error: bool,
     },
+    /// User-attached image (base64 inline) plus an optional vision-model
+    /// description reused for text-only models.
+    #[serde(rename = "image")]
+    Image {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 /// Serializable form of an `llm::Message`.
@@ -329,6 +338,11 @@ impl From<&Content> for StoredContent {
                 content: content.clone(),
                 is_error: *is_error,
             },
+            Content::Image(image) => Self::Image {
+                media_type: image.media_type.clone(),
+                data: image.data.clone(),
+                description: image.description.clone(),
+            },
         }
     }
 }
@@ -357,6 +371,15 @@ impl From<StoredContent> for Content {
                 content,
                 is_error,
             },
+            StoredContent::Image {
+                media_type,
+                data,
+                description,
+            } => Content::Image(llm::ImageData {
+                media_type,
+                data,
+                description,
+            }),
         }
     }
 }
@@ -1509,7 +1532,9 @@ pub fn snapshot_entries(session: &Session) -> Vec<SessionSnapshotEntry> {
                             }
                             reasoning.push_str(text);
                         }
-                        StoredContent::ToolResult { .. } | StoredContent::Opaque { .. } => {}
+                        StoredContent::ToolResult { .. }
+                        | StoredContent::Opaque { .. }
+                        | StoredContent::Image { .. } => {}
                     }
                 }
                 if !markdown.is_empty() || !reasoning.is_empty() {
@@ -1607,6 +1632,22 @@ pub fn snapshot_entries(session: &Session) -> Vec<SessionSnapshotEntry> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_round_trips_with_its_description() {
+        let message = Message {
+            role: Role::User,
+            content: vec![Content::Image(llm::ImageData {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                description: Some("a cat".into()),
+            })],
+        };
+        let stored = StoredMessage::from_llm(&message);
+        let json = serde_json::to_string(&stored).unwrap();
+        let back: StoredMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(Message::from(back), message);
+    }
 
     #[test]
     fn message_round_trip_preserves_reasoning_and_tool_ids() {

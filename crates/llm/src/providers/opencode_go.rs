@@ -104,6 +104,12 @@ impl Provider for OpenCodeGoProvider {
         "opencode-go"
     }
 
+    /// Unlisted models are treated as text-only rather than risking a
+    /// provider error on an image.
+    fn supports_images(&self, model: &str) -> bool {
+        crate::catalog::model_accepts_images(crate::catalog::OPENCODE_GO, model).unwrap_or(false)
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
         let dialect = dialect_for_model(&req.model);
         if matches!(req.reasoning, ReasoningPolicy::Effort(_)) && dialect != Dialect::Responses {

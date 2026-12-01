@@ -172,6 +172,7 @@ base_url = "http://localhost:1234/v1"   # required; API root, including /v1
 api_key_env = "LMSTUDIO_API_KEY"        # optional; omit when no key is needed
 default_model = "qwen3-coder-30b"       # optional; used when `model` is unset
 context_window = 32768                  # optional; see below
+images = false                          # optional; set true if the models accept images
 
 [providers.lmstudio.headers]            # optional literal, non-secret values
 X-Client = "harness"

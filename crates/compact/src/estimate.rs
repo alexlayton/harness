@@ -54,6 +54,9 @@ fn role_len(role: &llm::Role) -> usize {
     }
 }
 
+/// Flat token charge for one attached image.
+const IMAGE_TOKENS: usize = 1_600;
+
 fn content_len(content: &llm::Content) -> usize {
     match content {
         llm::Content::Text(text) => text.len(),
@@ -71,6 +74,9 @@ fn content_len(content: &llm::Content) -> usize {
             content,
             is_error: _,
         } => tool_call_id.len().saturating_add(content.len()),
+        // Providers bill images by dimensions, not base64 length, so charge
+        // a flat ~1,600 tokens instead of counting megabytes of base64.
+        llm::Content::Image(_) => IMAGE_TOKENS * 4,
     }
 }
 

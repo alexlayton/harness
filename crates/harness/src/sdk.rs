@@ -229,6 +229,7 @@ pub async fn run(prompt: String, options: RunOptions, cancel: CancellationToken)
     .with_mcp_servers(config.mcp_servers.clone())
     .with_project_context(context)
     .with_prewalk(config.prewalk.settings(options.resume.is_some())?)
+    .with_vision_target(config.vision.clone())
     .with_provider_factory(provider_factory(
         config.custom_providers.clone(),
         config.copilot_auth.clone(),

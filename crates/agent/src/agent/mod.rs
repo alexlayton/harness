@@ -25,6 +25,7 @@ mod prewalk;
 mod reload;
 mod tool_dispatch;
 mod turn;
+mod vision;
 
 use commands::spawn_model_metadata;
 pub use commands::{ProviderFactory, ReloadSettings, Reloader, spawn_model_list};
@@ -43,6 +44,7 @@ pub(crate) use tool_dispatch::{
     plan_tool_batches,
 };
 pub(crate) use turn::{TurnControl, append_assistant};
+pub use vision::VisionTarget;
 
 /// Maximum number of times a turn re-streams after a recoverable failure:
 /// malformed tool-call arguments, a retryable mid-stream error, or an empty
@@ -154,6 +156,8 @@ pub struct Agent {
     model_metadata_tx: Option<mpsc::UnboundedSender<ModelMetadata>>,
     /// One-shot planning-to-implementation model handoff.
     prewalk: PrewalkState,
+    /// Model that describes prompt images for text-only models.
+    vision: Option<VisionTarget>,
 }
 
 /// Slot holding the connected MCP runtime, if any.
@@ -293,6 +297,7 @@ impl Agent {
             subagent_runner: None,
             model_metadata_tx: None,
             prewalk: PrewalkState::default(),
+            vision: None,
         }
     }
 

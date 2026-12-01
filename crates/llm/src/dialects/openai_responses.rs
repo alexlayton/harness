@@ -130,6 +130,26 @@ pub fn convert_input(messages: &[Message]) -> Vec<Value> {
     for message in messages {
         match message.role {
             Role::System => {}
+            Role::User
+                if message
+                    .content
+                    .iter()
+                    .any(|item| matches!(item, Content::Image(_))) =>
+            {
+                let parts: Vec<Value> = message
+                    .content
+                    .iter()
+                    .filter_map(|item| match item {
+                        Content::Text(text) => Some(json!({ "type": "input_text", "text": text })),
+                        Content::Image(image) => Some(json!({
+                            "type": "input_image",
+                            "image_url": image.data_url(),
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                items.push(json!({ "type": "message", "role": "user", "content": parts }));
+            }
             Role::User => {
                 for text in text_parts(&message.content) {
                     items.push(json!({

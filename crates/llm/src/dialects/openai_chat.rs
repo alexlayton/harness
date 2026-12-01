@@ -154,8 +154,28 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                 }
             }
             Role::User => {
-                let text = text_content(&message.content);
-                wire.push(json!({ "role": "user", "content": text }));
+                if message
+                    .content
+                    .iter()
+                    .any(|item| matches!(item, Content::Image(_)))
+                {
+                    let parts: Vec<Value> = message
+                        .content
+                        .iter()
+                        .filter_map(|item| match item {
+                            Content::Text(text) => Some(json!({ "type": "text", "text": text })),
+                            Content::Image(image) => Some(json!({
+                                "type": "image_url",
+                                "image_url": { "url": image.data_url() },
+                            })),
+                            _ => None,
+                        })
+                        .collect();
+                    wire.push(json!({ "role": "user", "content": parts }));
+                } else {
+                    let text = text_content(&message.content);
+                    wire.push(json!({ "role": "user", "content": text }));
+                }
             }
             Role::Assistant => {
                 let mut text = String::new();
@@ -173,6 +193,7 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                         })),
                         Content::Reasoning(_)
                         | Content::Opaque { .. }
+                        | Content::Image(_)
                         | Content::ToolResult { .. } => {}
                     }
                 }

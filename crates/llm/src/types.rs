@@ -30,6 +30,32 @@ pub enum Content {
         content: String,
         is_error: bool,
     },
+    /// An image attached to a user message. Dialects send it natively to
+    /// image-capable models; [`downgrade_images`] replaces it with text for
+    /// models that cannot read images.
+    Image(ImageData),
+}
+
+/// Base64 image bytes plus an optional text stand-in.
+///
+/// `description` is filled when a vision model described the image on behalf
+/// of a text-only model, so the description is persisted with the image and a
+/// later text-only request never has to describe it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageData {
+    /// IANA media type such as `image/png`.
+    pub media_type: String,
+    /// Standard (padded) base64 of the image bytes.
+    pub data: String,
+    /// Vision-model description used when the active model is text-only.
+    pub description: Option<String>,
+}
+
+impl ImageData {
+    /// `data:` URL form used by OpenAI-style wire formats.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -321,5 +347,109 @@ impl Message {
                 is_error,
             }],
         }
+    }
+}
+
+/// Replace every image with text so a text-only model can take the history.
+///
+/// Runs per request and never mutates stored history, so switching back to a
+/// vision model still sees the real image. A vision-model description is used
+/// when present; otherwise a short placeholder.
+pub fn downgrade_images(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| Message {
+            role: message.role.clone(),
+            content: message
+                .content
+                .iter()
+                .map(|content| match content {
+                    Content::Image(image) => Content::Text(match &image.description {
+                        Some(text) => format!("<image>\n{text}\n</image>"),
+                        None => "(image omitted: model does not support images)".to_owned(),
+                    }),
+                    other => other.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn downgrade_uses_description_or_placeholder() {
+        let image = |description: Option<&str>| {
+            Content::Image(ImageData {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                description: description.map(str::to_owned),
+            })
+        };
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![image(Some("a cat")), image(None)],
+        }];
+        let out = downgrade_images(&messages);
+        assert_eq!(
+            out[0].content,
+            vec![
+                Content::Text("<image>\na cat\n</image>".into()),
+                Content::Text("(image omitted: model does not support images)".into())
+            ]
+        );
+        assert!(matches!(messages[0].content[0], Content::Image(_)));
+    }
+}
+
+#[cfg(test)]
+mod image_wire_tests {
+    use super::*;
+    use crate::dialects::{anthropic, openai_chat, openai_responses};
+    use serde_json::json;
+
+    fn message() -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::Text("what is this".into()),
+                Content::Image(ImageData {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    description: None,
+                }),
+            ],
+        }]
+    }
+
+    #[test]
+    fn anthropic_uses_base64_source_blocks() {
+        let wire = anthropic::convert_messages(&message());
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+    }
+
+    #[test]
+    fn chat_completions_uses_image_url_data_urls() {
+        let wire = openai_chat::convert_messages(&message());
+        assert_eq!(wire[0]["content"][0]["type"], "text");
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})
+        );
+    }
+
+    #[test]
+    fn responses_uses_input_image() {
+        let wire = openai_responses::convert_input(&message());
+        assert_eq!(wire.len(), 1);
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"})
+        );
     }
 }
