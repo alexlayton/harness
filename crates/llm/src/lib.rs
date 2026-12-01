@@ -32,9 +32,9 @@ fn install_ring_crypto_provider() {
 pub use error::LlmError;
 pub use provider::{EventStream, Provider, RetryCallback};
 pub use types::{
-    CompletionRequest, Content, Message, ModelInfo, ReasoningEffort, ReasoningPolicy,
+    CompletionRequest, Content, ImageData, Message, ModelInfo, ReasoningEffort, ReasoningPolicy,
     ReasoningSummary, Role, StreamEvent, SubscriptionUsage, SubscriptionUsageWindow, ToolCall,
-    ToolDefinition, Usage,
+    ToolDefinition, Usage, downgrade_images,
 };
 pub use util::as_u64;
 pub use util::{truncate_utf8, truncate_utf8_prefix};
