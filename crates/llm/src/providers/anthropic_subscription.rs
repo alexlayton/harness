@@ -153,9 +153,11 @@ impl Provider for AnthropicSubscriptionProvider {
     fn name(&self) -> &'static str {
         "anthropic-claude"
     }
-    /// Every Claude model on the subscription accepts images.
-    fn supports_images(&self, _model: &str) -> bool {
-        true
+    /// Claude models accept images; the catalogue can only say otherwise for
+    /// a model it lists as text-only.
+    fn supports_images(&self, model: &str) -> bool {
+        crate::catalog::model_accepts_images(crate::catalog::ANTHROPIC_SUBSCRIPTION, model)
+            .unwrap_or(true)
     }
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let builtin = SUBSCRIPTION_MODELS

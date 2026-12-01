@@ -408,6 +408,12 @@ image and reused:
 model = "anthropic-claude:claude-sonnet-4-5"   # [<provider>:]<model>
 ```
 
+Image support comes from the models.dev catalogue (`modalities.input`) for
+OpenRouter, OpenCode Go and GitHub Copilot, which treat unlisted models as
+text-only; Claude and ChatGPT Codex models are assumed to accept images unless
+the catalogue lists them as text-only. `HARNESS_MODELS_DEV=off` disables the
+catalogue.
+
 With a text-only model and no `[vision].model`, a prompt that contains an image
 is rejected and nothing is sent or saved. Custom providers must opt in with
 `images = true`, because local servers do not advertise what their models

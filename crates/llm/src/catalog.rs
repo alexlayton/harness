@@ -32,12 +32,17 @@ pub const ANTHROPIC_SUBSCRIPTION: &str = "anthropic-claude";
 pub const GITHUB_COPILOT: &str = crate::providers::github_copilot::PROVIDER_NAME;
 /// Catalogue key for the ChatGPT Codex subscription provider.
 pub const OPENAI_CODEX: &str = crate::providers::openai_codex::PROVIDER_NAME;
+/// Catalogue key for OpenRouter, which this module only consults for model
+/// capabilities (its live model list stays authoritative).
+pub const OPENROUTER: &str = "openrouter";
+/// Catalogue key for OpenCode Go, used the same way as [`OPENROUTER`].
+pub const OPENCODE_GO: &str = "opencode-go";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// The whole models.dev document is larger than typical metadata bodies.
 const MAX_CATALOGUE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_FILE_NAME: &str = "models.json";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 /// Claude models released before this predate the subscription catalogue
 /// (and the built-in table already covers everything after it that matters).
 const CLAUDE_MIN_RELEASE: &str = "2025-09-01";
@@ -233,6 +238,12 @@ fn is_copilot(_id: &str, model: &WireModel) -> bool {
     model.kind.is_none() && model.tool_call
 }
 
+/// Gateways list their own models live; the catalogue only supplies
+/// capabilities for them, so every chat model is kept.
+fn is_chat_model(_id: &str, model: &WireModel) -> bool {
+    model.kind.is_none()
+}
+
 type Filter = fn(&str, &WireModel) -> bool;
 
 /// Extract the subscription-relevant models from a models.dev `api.json`
@@ -242,10 +253,12 @@ type Filter = fn(&str, &WireModel) -> bool;
 pub(crate) fn parse_models_dev(body: &str) -> Result<BTreeMap<String, Vec<RemoteModel>>, LlmError> {
     let root: BTreeMap<String, Value> = serde_json::from_str(body)
         .map_err(|error| LlmError::Parse(format!("models.dev catalogue: {error}")))?;
-    let sources: [(&str, &str, Filter); 3] = [
+    let sources: [(&str, &str, Filter); 5] = [
         ("anthropic", ANTHROPIC_SUBSCRIPTION, is_claude_subscription),
         ("openai", OPENAI_CODEX, is_codex),
         ("github-copilot", GITHUB_COPILOT, is_copilot),
+        ("openrouter", OPENROUTER, is_chat_model),
+        ("opencode-go", OPENCODE_GO, is_chat_model),
     ];
     let mut out = BTreeMap::new();
     for (source, provider, filter) in sources {
@@ -391,6 +404,13 @@ pub fn remote_model(provider: &str, id: &str) -> Option<RemoteModel> {
         .find(|model| model.id == id)
 }
 
+/// Whether the catalogue says `id` accepts image input. `None` when the model
+/// is not listed (or the catalogue is unavailable), so callers choose their
+/// own default for unknown models.
+pub fn model_accepts_images(provider: &str, id: &str) -> Option<bool> {
+    remote_model(provider, id).map(|model| model.images)
+}
+
 /// Refresh the cache in the background when it is stale. Returns
 /// immediately; must be called inside a Tokio runtime (otherwise it is a
 /// no-op). Failures are logged and leave the existing cache in place.
@@ -505,6 +525,11 @@ mod tests {
         "kimi-k3": {"tool_call": true, "reasoning": true, "release_date": "2026-07-16"},
         "text-embedding": {"type": "embedding", "tool_call": true}
       }},
+      "openrouter": {"models": {
+        "vendor/seer": {"tool_call": true, "modalities": {"input": ["text", "image"]}},
+        "vendor/blind": {"tool_call": true, "modalities": {"input": ["text"]}},
+        "vendor/imagegen": {"type": "image"}
+      }},
       "other": {"weird": true}
     }"#;
 
@@ -545,6 +570,21 @@ mod tests {
             Some((Some("responses".into()), None))
         );
         assert_eq!(dialect("kimi-k3"), Some((None, None)));
+    }
+
+    #[test]
+    fn modalities_decide_image_support_for_gateways() {
+        let parsed = parse_models_dev(FIXTURE).unwrap();
+        let images = |id: &str| {
+            parsed[OPENROUTER]
+                .iter()
+                .find(|model| model.id == id)
+                .map(|model| model.images)
+        };
+        assert_eq!(images("vendor/seer"), Some(true));
+        assert_eq!(images("vendor/blind"), Some(false));
+        // Non-chat models are not kept at all.
+        assert_eq!(images("vendor/imagegen"), None);
     }
 
     #[test]
