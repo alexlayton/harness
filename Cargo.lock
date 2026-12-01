@@ -2500,9 +2500,11 @@ version = "0.12.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
+ "image",
  "libc",
  "llm",
  "reqwest",

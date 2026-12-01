@@ -109,13 +109,23 @@ pub(crate) fn flatten(result: &CallToolResult) -> String {
     writer.finish()
 }
 
+/// Images one MCP result may attach, matching the codemode limit.
+const MAX_IMAGES: usize = 4;
+
 /// Images in an MCP result, prepared for the model. Failures become display
 /// notes so the model is never told an image was attached when it was not.
 pub(crate) fn extract_images(result: &CallToolResult) -> (Vec<llm::ImageData>, Vec<String>) {
     let mut images = Vec::new();
     let mut notes = Vec::new();
+    let mut dropped = 0usize;
     for block in &result.content {
         if let ContentBlock::Image(image) = block {
+            // Bound the aggregate before decoding anything: every kept image
+            // is sent on each later request and stored in the session log.
+            if images.len() >= MAX_IMAGES {
+                dropped += 1;
+                continue;
+            }
             match tools::image::prepare_base64(&image.data) {
                 Ok(Some(prepared)) => images.push(prepared),
                 Ok(None) => notes.push(format!(
@@ -125,6 +135,11 @@ pub(crate) fn extract_images(result: &CallToolResult) -> (Vec<llm::ImageData>, V
                 Err(error) => notes.push(format!("[image not attached: {error}]")),
             }
         }
+    }
+    if dropped > 0 {
+        notes.push(format!(
+            "[{dropped} image(s) not attached: at most {MAX_IMAGES} per result]"
+        ));
     }
     (images, notes)
 }
@@ -201,6 +216,22 @@ pub(crate) fn cap_display(value: impl fmt::Display) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn images_are_capped_per_result_and_the_rest_noted() {
+        use base64::Engine as _;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let blocks = (0..7)
+            .map(|_| ContentBlock::image(data.clone(), "image/png"))
+            .collect();
+        let (images, notes) = extract_images(&CallToolResult::success(blocks));
+        assert_eq!(images.len(), MAX_IMAGES);
+        assert_eq!(notes, ["[3 image(s) not attached: at most 4 per result]"]);
+    }
 
     #[test]
     fn empty_results_are_explicit() {

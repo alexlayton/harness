@@ -29,6 +29,8 @@ llm.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 axum = "0.8"
 tempfile = "3"
 rmcp = { version = "3.1.4", default-features = false, features = ["server", "transport-streamable-http-server"] }
