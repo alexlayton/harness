@@ -1634,6 +1634,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn image_round_trips_with_its_description() {
+        let message = Message {
+            role: Role::User,
+            content: vec![Content::Image(llm::ImageData {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                description: Some("a cat".into()),
+            })],
+        };
+        let stored = StoredMessage::from_llm(&message);
+        let json = serde_json::to_string(&stored).unwrap();
+        let back: StoredMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(Message::from(back), message);
+    }
+
+    #[test]
     fn message_round_trip_preserves_reasoning_and_tool_ids() {
         let message = Message {
             role: Role::Assistant,

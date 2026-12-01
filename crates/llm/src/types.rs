@@ -403,3 +403,53 @@ mod image_tests {
         assert!(matches!(messages[0].content[0], Content::Image(_)));
     }
 }
+
+#[cfg(test)]
+mod image_wire_tests {
+    use super::*;
+    use crate::dialects::{anthropic, openai_chat, openai_responses};
+    use serde_json::json;
+
+    fn message() -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::Text("what is this".into()),
+                Content::Image(ImageData {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    description: None,
+                }),
+            ],
+        }]
+    }
+
+    #[test]
+    fn anthropic_uses_base64_source_blocks() {
+        let wire = anthropic::convert_messages(&message());
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}})
+        );
+    }
+
+    #[test]
+    fn chat_completions_uses_image_url_data_urls() {
+        let wire = openai_chat::convert_messages(&message());
+        assert_eq!(wire[0]["content"][0]["type"], "text");
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})
+        );
+    }
+
+    #[test]
+    fn responses_uses_input_image() {
+        let wire = openai_responses::convert_input(&message());
+        assert_eq!(wire.len(), 1);
+        assert_eq!(
+            wire[0]["content"][1],
+            json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"})
+        );
+    }
+}
