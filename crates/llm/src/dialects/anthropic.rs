@@ -182,18 +182,28 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
     for message in messages {
         if message.role == Role::Tool {
             for content in &message.content {
-                if let Content::ToolResult {
-                    tool_call_id,
-                    content,
-                    is_error,
-                } = content
-                {
-                    pending_tool_results.push(json!({
+                match content {
+                    Content::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error,
+                    } => pending_tool_results.push(json!({
                         "type": "tool_result",
                         "tool_use_id": tool_call_id,
                         "content": content,
                         "is_error": is_error,
-                    }));
+                    })),
+                    // An image after a result belongs to that result. Error
+                    // results cannot carry images on this API, so they are
+                    // dropped there rather than failing the request.
+                    Content::Image(image) => {
+                        if let Some(result) = pending_tool_results.last_mut()
+                            && result["is_error"] == json!(false)
+                        {
+                            attach_tool_image(result, image);
+                        }
+                    }
+                    _ => {}
                 }
             }
             continue;
@@ -245,6 +255,28 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
     }
     flush_tool_results(&mut result, &mut pending_tool_results);
     result
+}
+
+/// Turn a string-content `tool_result` into block content and append an image.
+fn attach_tool_image(result: &mut Value, image: &crate::ImageData) {
+    let mut blocks = match result["content"].take() {
+        Value::String(text) if text.is_empty() => vec![json!({
+            "type": "text",
+            "text": "(see attached image)",
+        })],
+        Value::String(text) => vec![json!({ "type": "text", "text": text })],
+        Value::Array(blocks) => blocks,
+        _ => Vec::new(),
+    };
+    blocks.push(json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.media_type,
+            "data": image.data,
+        },
+    }));
+    result["content"] = Value::Array(blocks);
 }
 
 fn flush_tool_results(result: &mut Vec<Value>, pending: &mut Vec<Value>) {

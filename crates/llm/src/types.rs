@@ -356,21 +356,33 @@ impl Message {
 /// vision model still sees the real image. A vision-model description is used
 /// when present; otherwise a short placeholder.
 pub fn downgrade_images(messages: &[Message]) -> Vec<Message> {
+    let stand_in = |image: &ImageData| match &image.description {
+        Some(text) => format!("<image>\n{text}\n</image>"),
+        None => "(image omitted: model does not support images)".to_owned(),
+    };
     messages
         .iter()
-        .map(|message| Message {
-            role: message.role.clone(),
-            content: message
-                .content
-                .iter()
-                .map(|content| match content {
-                    Content::Image(image) => Content::Text(match &image.description {
-                        Some(text) => format!("<image>\n{text}\n</image>"),
-                        None => "(image omitted: model does not support images)".to_owned(),
-                    }),
-                    other => other.clone(),
-                })
-                .collect(),
+        .map(|message| {
+            let mut content: Vec<Content> = Vec::with_capacity(message.content.len());
+            for item in &message.content {
+                match item {
+                    // Tool messages only carry text on the wire, so the
+                    // stand-in joins the result it belongs to.
+                    Content::Image(image) if message.role == Role::Tool => {
+                        if let Some(Content::ToolResult { content: text, .. }) = content.last_mut()
+                        {
+                            text.push('\n');
+                            text.push_str(&stand_in(image));
+                        }
+                    }
+                    Content::Image(image) => content.push(Content::Text(stand_in(image))),
+                    other => content.push(other.clone()),
+                }
+            }
+            Message {
+                role: message.role.clone(),
+                content,
+            }
         })
         .collect()
 }
@@ -451,5 +463,69 @@ mod image_wire_tests {
             wire[0]["content"][1],
             json!({"type": "input_image", "image_url": "data:image/png;base64,AAAA"})
         );
+    }
+
+    fn tool_messages() -> Vec<Message> {
+        vec![
+            Message::assistant(vec![Content::ToolCall(ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            })]),
+            Message {
+                role: Role::Tool,
+                content: vec![
+                    Content::ToolResult {
+                        tool_call_id: "c1".into(),
+                        content: "Read image".into(),
+                        is_error: false,
+                    },
+                    Content::Image(ImageData {
+                        media_type: "image/png".into(),
+                        data: "AAAA".into(),
+                        description: None,
+                    }),
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn anthropic_nests_tool_images_in_the_result() {
+        let wire = anthropic::convert_messages(&tool_messages());
+        let result = &wire[1]["content"][0];
+        assert_eq!(result["content"][0]["text"], "Read image");
+        assert_eq!(result["content"][1]["type"], "image");
+    }
+
+    #[test]
+    fn responses_puts_tool_images_in_the_output_array() {
+        let wire = openai_responses::convert_input(&tool_messages());
+        let output = &wire.last().unwrap()["output"];
+        assert_eq!(
+            output[0],
+            json!({"type": "input_text", "text": "Read image"})
+        );
+        assert_eq!(output[1]["type"], "input_image");
+    }
+
+    #[test]
+    fn chat_sends_tool_images_in_a_following_user_message() {
+        let wire = openai_chat::convert_messages(&tool_messages());
+        assert_eq!(wire[1]["role"], "tool");
+        assert_eq!(wire[1]["content"], "Read image");
+        assert_eq!(wire[2]["role"], "user");
+        assert_eq!(wire[2]["content"][1]["type"], "image_url");
+    }
+
+    #[test]
+    fn downgrade_folds_tool_images_into_the_result_text() {
+        let out = downgrade_images(&tool_messages());
+        match &out[1].content[..] {
+            [Content::ToolResult { content, .. }] => {
+                assert!(content.starts_with("Read image\n(image omitted"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
