@@ -32,6 +32,7 @@ impl Tool for Echo {
             content: args.to_string(),
             summary: "echo".into(),
             is_error: false,
+            images: Vec::new(),
         }
     }
 
@@ -540,6 +541,7 @@ impl CodemodeExecutor for LogExecutor {
                 content: args.to_string(),
                 summary: "echo".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             None,
         )
@@ -747,4 +749,49 @@ fn many_failed_servers_keep_the_roster_bounded() {
         roster.contains("failing19") && roster.contains("srv ("),
         "{roster}"
     );
+}
+
+struct Snap;
+
+#[async_trait]
+impl Tool for Snap {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            definition: ToolDefinition {
+                name: "snap".into(),
+                description: "Return a picture".into(),
+                parameters: json!({"type": "object"}),
+            },
+            prompt: ToolPrompt::new("Snap", ["Takes a picture"]),
+        }
+    }
+
+    async fn execute(&self, _args: Value, _cancel: CancellationToken) -> ToolOutput {
+        ToolOutput {
+            content: "took a picture".into(),
+            summary: "snap".into(),
+            is_error: false,
+            images: vec![llm::ImageData {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+                description: None,
+            }],
+        }
+    }
+}
+
+#[tokio::test]
+async fn images_from_nested_calls_attach_to_the_result_up_to_a_cap() {
+    let mut registry = ToolRegistry::new(vec![Box::new(Snap)]);
+    registry.enable_codemode(&[]).unwrap();
+    let output = registry
+        .execute(
+            "codemode",
+            snippet("for _ in range(6):\n    tools['snap']()\n'ok'"),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!output.is_error, "{}", output.content);
+    assert_eq!(output.images.len(), MAX_ATTACHED_IMAGES);
+    assert!(!output.content.contains("AAAA"));
 }

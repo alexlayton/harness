@@ -321,6 +321,7 @@ impl SecretMasker {
             content: self.mask_text(&output.content),
             is_error: output.is_error,
             summary: self.mask_text(&output.summary),
+            images: output.images,
         }
     }
 

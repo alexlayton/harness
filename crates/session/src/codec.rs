@@ -449,6 +449,10 @@ fn event_data(event: &SessionEvent) -> Result<Value> {
         }
         SessionEvent::Reasoning { text } => Ok(json!({ "text": text })),
         SessionEvent::ToolCall { call } => serde_json::to_value(call),
+        SessionEvent::ToolImages {
+            tool_call_id,
+            images,
+        } => Ok(json!({ "tool_call_id": tool_call_id, "images": images })),
         SessionEvent::ToolResult {
             tool_call_id,
             content,
@@ -518,6 +522,19 @@ fn decode_event(kind: &str, data: Value) -> std::result::Result<SessionEvent, St
                     content: data.content,
                     is_error: data.is_error,
                     tool_name: data.tool_name,
+                })
+                .map_err(|error| error.to_string())
+        }
+        "tool_images" => {
+            #[derive(Deserialize)]
+            struct Data {
+                tool_call_id: String,
+                images: Vec<crate::model::StoredImage>,
+            }
+            serde_json::from_value::<Data>(data)
+                .map(|data| SessionEvent::ToolImages {
+                    tool_call_id: data.tool_call_id,
+                    images: data.images,
                 })
                 .map_err(|error| error.to_string())
         }

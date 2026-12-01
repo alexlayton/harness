@@ -127,6 +127,48 @@ impl Agent {
         Ok(Some(content))
     }
 
+    /// Describe images a tool returned when the active model cannot read
+    /// them. Best effort: on any problem the images are kept undescribed and
+    /// become a placeholder at request time, so a tool result never fails
+    /// because of its pictures.
+    pub(crate) async fn describe_tool_images(
+        &self,
+        context: &str,
+        images: Vec<ImageData>,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Vec<ImageData> {
+        if images.is_empty() || self.provider.supports_images(&self.model) {
+            return images;
+        }
+        let Some(target) = self.vision.clone() else {
+            return images;
+        };
+        let provider = match self.vision_provider(&target) {
+            Ok(provider) if provider.supports_images(&target.model) => provider,
+            _ => return images,
+        };
+        send(
+            events,
+            AgentEvent::Notice(format!(
+                "describing {} tool image(s) with {target}",
+                images.len()
+            )),
+        );
+        let mut described = Vec::with_capacity(images.len());
+        for image in images {
+            let text = describe_image(provider.clone(), &target.model, context, &image, cancel)
+                .await
+                .ok()
+                .map(|text| self.secret_masker.mask_text(&text));
+            described.push(ImageData {
+                description: text.or(image.description.clone()),
+                ..image
+            });
+        }
+        described
+    }
+
     fn vision_provider(&self, target: &VisionTarget) -> Result<Arc<dyn Provider>, String> {
         match &target.provider {
             Some(name) if !name.eq_ignore_ascii_case(self.provider.name()) => {
@@ -399,5 +441,172 @@ mod tests {
                 llm::ReasoningPolicy::Effort(llm::ReasoningEffort::Minimal)
             ]
         );
+    }
+
+    /// Tool that returns a tiny PNG, like a camera snapshot.
+    struct Snap {
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl tools::Tool for Snap {
+        fn spec(&self) -> tools::ToolSpec {
+            tools::ToolSpec {
+                definition: llm::ToolDefinition {
+                    name: "snap".into(),
+                    description: "take a picture".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+                prompt: tools::ToolPrompt::default(),
+            }
+        }
+
+        fn concurrency(&self, _args: &serde_json::Value) -> tools::Concurrency {
+            tools::Concurrency::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _cancel: CancellationToken,
+        ) -> tools::ToolOutput {
+            tools::ToolOutput {
+                content: "took a picture".into(),
+                is_error: self.fail,
+                summary: "snap".into(),
+                images: vec![ImageData {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    description: None,
+                }],
+            }
+        }
+    }
+
+    /// Calls `snap` once, then answers; records non-description requests.
+    struct ToolCaller {
+        seeing: &'static str,
+        main_calls: Mutex<usize>,
+        requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for ToolCaller {
+        fn name(&self) -> &str {
+            "caller"
+        }
+        fn supports_images(&self, model: &str) -> bool {
+            model == self.seeing
+        }
+        async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
+            self.requests.lock().unwrap().push(request.clone());
+            let mut events = Vec::new();
+            if request.system.as_deref() == Some(DESCRIBE_SYSTEM) {
+                events.push(Ok(StreamEvent::TextDelta("a desk".into())));
+            } else {
+                let mut calls = self.main_calls.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    events.push(Ok(StreamEvent::ToolCallComplete(llm::ToolCall {
+                        id: "t1".into(),
+                        name: "snap".into(),
+                        arguments: serde_json::json!({}),
+                    })));
+                } else {
+                    events.push(Ok(StreamEvent::TextDelta("done".into())));
+                }
+            }
+            events.push(Ok(StreamEvent::Done {
+                usage: None,
+                stop_reason: None,
+            }));
+            Ok(Box::pin(stream::iter(events)))
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn run_snap(
+        model: &str,
+        vision: Option<VisionTarget>,
+        fail: bool,
+    ) -> Vec<CompletionRequest> {
+        let provider = Arc::new(ToolCaller {
+            seeing: "vision",
+            main_calls: Mutex::new(0),
+            requests: Mutex::new(Vec::new()),
+        });
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        input_tx
+            .send(InputMessage::Message("what do you see".into()))
+            .unwrap();
+        drop(input_tx);
+        Agent::new(
+            provider.clone(),
+            ToolRegistry::new(vec![Box::new(Snap { fail })]),
+            model,
+            CancellationToken::new(),
+        )
+        .with_vision_target(vision)
+        .run(input_rx, event_tx)
+        .await;
+        provider.requests.lock().unwrap().clone()
+    }
+
+    fn tool_message(request: &CompletionRequest) -> &Message {
+        request
+            .messages
+            .iter()
+            .find(|message| message.role == llm::Role::Tool)
+            .expect("tool message")
+    }
+
+    #[tokio::test]
+    async fn tool_images_reach_an_image_capable_model() {
+        let requests = run_snap("vision", None, false).await;
+        let last = requests.last().unwrap();
+        assert!(matches!(
+            tool_message(last).content.as_slice(),
+            [Content::ToolResult { .. }, Content::Image(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn images_on_error_results_are_kept() {
+        // A codemode snippet that fails after taking a picture still delivers it.
+        let requests = run_snap("vision", None, true).await;
+        let last = requests.last().unwrap();
+        assert!(matches!(
+            tool_message(last).content.as_slice(),
+            [
+                Content::ToolResult { is_error: true, .. },
+                Content::Image(_)
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn tool_images_become_text_for_a_text_only_model() {
+        let target = VisionTarget {
+            provider: None,
+            model: "vision".into(),
+        };
+        let requests = run_snap("text", Some(target), false).await;
+        let last = requests.last().unwrap();
+        match tool_message(last).content.as_slice() {
+            [Content::ToolResult { content, .. }] => assert!(content.contains("a desk")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_images_without_a_vision_model_leave_a_placeholder() {
+        let requests = run_snap("text", None, false).await;
+        match tool_message(requests.last().unwrap()).content.as_slice() {
+            [Content::ToolResult { content, .. }] => assert!(content.contains("image omitted")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

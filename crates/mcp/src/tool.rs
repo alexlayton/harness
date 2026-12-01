@@ -1,5 +1,5 @@
 use crate::MCP_CALL_TIMEOUT;
-use crate::output::{MAX_OUTPUT_BYTES, flatten};
+use crate::output::{MAX_OUTPUT_BYTES, extract_images, flatten};
 use crate::{McpError, normalized_tool_name};
 use async_trait::async_trait;
 use llm::ToolDefinition;
@@ -409,15 +409,23 @@ impl McpTool {
             content: crate::output::cap_display(self.redactions.apply(&message.to_string())),
             is_error: true,
             summary: self.summary(),
+            images: Vec::new(),
         }
     }
 }
 
 fn execution_output(result: CallToolResult, summary: String) -> (ToolOutput, Option<Value>) {
+    let (images, notes) = extract_images(&result);
+    let mut content = flatten(&result);
+    for note in notes {
+        content.push('\n');
+        content.push_str(&note);
+    }
     let output = ToolOutput {
-        content: flatten(&result),
+        content,
         is_error: result.is_error.unwrap_or(false),
         summary,
+        images,
     };
     let structured = result.structured_content.filter(|value| {
         // Check compact JSON size with a fixed sink. Oversized values are

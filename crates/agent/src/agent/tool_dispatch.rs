@@ -523,8 +523,8 @@ async fn execute_with_secret_policy(
         ToolOutput {
             content: "tool arguments were rejected because secret values and placeholders are not supported in JSON object keys".into(),
             is_error: true,
-            summary: "rejected secret-bearing argument key".into(),
-        }
+            summary: "rejected secret-bearing argument key".into(), images: Vec::new(),
+}
     } else if name == CODEMODE_TOOL_NAME && registry.codemode_enabled() {
         let cancel = notifications.cancel.clone();
         let executor =
@@ -683,6 +683,7 @@ where
                 content: content.to_owned(),
                 is_error: true,
                 summary: call_summary(&call.name, &call.arguments),
+                images: Vec::new(),
             };
             let state = CallState::Cancelled { launched };
             hooks.finished(call, &output, started, state);
@@ -791,13 +792,35 @@ impl Agent {
                     call_outcome.output.is_error,
                     events,
                 )?;
+                let mut content = vec![Content::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: call_outcome.output.content,
+                    is_error: call_outcome.output.is_error,
+                }];
+                // Images ride in the same tool message, after their result.
+                // Error results keep theirs too: a codemode snippet that fails
+                // after taking a picture still delivers the picture.
+                let images = self
+                    .describe_tool_images(
+                        &call_outcome.output.summary,
+                        call_outcome.output.images,
+                        events,
+                        cancel,
+                    )
+                    .await;
+                if !images.is_empty() {
+                    self.persist_event(
+                        SessionEvent::ToolImages {
+                            tool_call_id: call.id.clone(),
+                            images: images.iter().map(session::StoredImage::from).collect(),
+                        },
+                        events,
+                    )?;
+                    content.extend(images.into_iter().map(Content::Image));
+                }
                 self.history.push(Message {
                     role: Role::Tool,
-                    content: vec![Content::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        content: call_outcome.output.content,
-                        is_error: call_outcome.output.is_error,
-                    }],
+                    content,
                 });
             }
 
@@ -815,6 +838,7 @@ impl Agent {
                             content: "cancelled".into(),
                             is_error: true,
                             summary: call_summary(&call.name, &call.arguments),
+                            images: Vec::new(),
                         };
                         hooks.finished(
                             call,
@@ -935,6 +959,7 @@ mod tests {
                 content: args["label"].as_str().unwrap_or_default().to_owned(),
                 is_error: false,
                 summary: "test".into(),
+                images: Vec::new(),
             }
         }
     }
@@ -978,6 +1003,7 @@ mod tests {
                     content: args["value"].as_str().unwrap().into(),
                     is_error: false,
                     summary: args["value"].as_str().unwrap().into(),
+                    images: Vec::new(),
                 }
             }
         }
@@ -1160,6 +1186,7 @@ mod tests {
                         content: "first".into(),
                         is_error: false,
                         summary: "gated".into(),
+                        images: Vec::new(),
                     }
                 } else {
                     // Park until the batch token is cancelled; the drop

@@ -171,28 +171,52 @@ pub fn convert_input(messages: &[Message]) -> Vec<Value> {
             }
             Role::Tool => {
                 for content in &message.content {
-                    if let Content::ToolResult {
-                        tool_call_id,
-                        content,
-                        is_error,
-                    } = content
-                    {
-                        let output = if *is_error {
-                            format!("Error: {content}")
-                        } else {
-                            content.clone()
-                        };
-                        items.push(json!({
-                            "type": "function_call_output",
-                            "call_id": tool_call_id,
-                            "output": output,
-                        }));
+                    match content {
+                        Content::ToolResult {
+                            tool_call_id,
+                            content,
+                            is_error,
+                        } => {
+                            let output = if *is_error {
+                                format!("Error: {content}")
+                            } else {
+                                content.clone()
+                            };
+                            items.push(json!({
+                                "type": "function_call_output",
+                                "call_id": tool_call_id,
+                                "output": output,
+                            }));
+                        }
+                        // Images after a result ride in that result's output,
+                        // which then becomes an array of input parts.
+                        Content::Image(image) => {
+                            if let Some(item) = items.last_mut()
+                                && item["type"] == "function_call_output"
+                            {
+                                attach_output_image(item, image);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
     items
+}
+
+/// Append an `input_image` part to a `function_call_output`, converting its
+/// text output to an array of parts first.
+fn attach_output_image(item: &mut Value, image: &crate::ImageData) {
+    let mut parts = match item["output"].take() {
+        Value::String(text) if text.is_empty() => Vec::new(),
+        Value::String(text) => vec![json!({ "type": "input_text", "text": text })],
+        Value::Array(parts) => parts,
+        _ => Vec::new(),
+    };
+    parts.push(json!({ "type": "input_image", "image_url": image.data_url() }));
+    item["output"] = Value::Array(parts);
 }
 
 /// Shared ordinary Responses item encoding. Codex uses these two items in

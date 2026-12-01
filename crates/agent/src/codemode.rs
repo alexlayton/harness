@@ -182,6 +182,7 @@ fn rejected(content: &str) -> ToolOutput {
         content: content.into(),
         is_error: true,
         summary: "codemode callback rejected".into(),
+        images: Vec::new(),
     }
 }
 
@@ -222,6 +223,7 @@ mod tests {
                 content: args.to_string(),
                 summary: args.to_string(),
                 is_error: false,
+                images: Vec::new(),
             }
         }
 
@@ -308,6 +310,7 @@ mod tests {
                 content: "secret-value".into(),
                 summary: "secret-value".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         });
         let CodemodeEvent::Finished { name, output, .. } = event else {

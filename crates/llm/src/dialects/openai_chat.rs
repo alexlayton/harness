@@ -145,7 +145,13 @@ pub fn convert_tools(tools: &[ToolDefinition]) -> Vec<Value> {
 
 pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
     let mut wire = Vec::new();
+    // Tool messages carry text only on this API, so images a tool returned
+    // follow the whole run of results as one user message.
+    let mut tool_images: Vec<Value> = Vec::new();
     for message in messages {
+        if message.role != Role::Tool {
+            flush_tool_images(&mut wire, &mut tool_images);
+        }
         match message.role {
             Role::System => {
                 let text = text_content(&message.content);
@@ -214,28 +220,48 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
             }
             Role::Tool => {
                 for item in &message.content {
-                    if let Content::ToolResult {
-                        tool_call_id,
-                        content,
-                        is_error,
-                    } = item
-                    {
-                        let content = if *is_error {
-                            format!("Error: {content}")
-                        } else {
-                            content.clone()
-                        };
-                        wire.push(json!({
-                            "role": "tool",
-                            "tool_call_id": tool_call_id,
-                            "content": content,
-                        }));
+                    match item {
+                        Content::ToolResult {
+                            tool_call_id,
+                            content,
+                            is_error,
+                        } => {
+                            let content = if *is_error {
+                                format!("Error: {content}")
+                            } else {
+                                content.clone()
+                            };
+                            wire.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tool_call_id,
+                                "content": content,
+                            }));
+                        }
+                        Content::Image(image) => tool_images.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": image.data_url() },
+                        })),
+                        _ => {}
                     }
                 }
             }
         }
     }
+    flush_tool_images(&mut wire, &mut tool_images);
     wire
+}
+
+/// Emit images collected from tool results as a single user message.
+fn flush_tool_images(wire: &mut Vec<Value>, images: &mut Vec<Value>) {
+    if images.is_empty() {
+        return;
+    }
+    let mut parts = vec![json!({
+        "type": "text",
+        "text": "Attached image(s) from tool result:",
+    })];
+    parts.append(images);
+    wire.push(json!({ "role": "user", "content": parts }));
 }
 
 fn text_content(content: &[Content]) -> String {

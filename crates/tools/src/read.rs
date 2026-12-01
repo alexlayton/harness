@@ -311,7 +311,7 @@ impl Tool for ReadTool {
         ToolSpec {
             definition: ToolDefinition {
                 name: "read".into(),
-                description: "Read a text file, optionally selecting a range of lines. Text files are detected by scanning the first 8 KB; files containing NUL bytes are treated as binary and rejected. Output is capped at 2,000 lines and 50 KiB. Paths may be relative to the working directory or absolute; absolute paths outside the working directory are readable too (skill paths included).".into(),
+                description: "Read a text file, optionally selecting a range of lines. Image files (PNG, JPEG, GIF, WebP) are returned as images you can see, resized if large; offset and limit do not apply to them. Other text files are detected by scanning the first 8 KB; files containing NUL bytes are treated as binary and rejected. Output is capped at 2,000 lines and 50 KiB. Paths may be relative to the working directory or absolute; absolute paths outside the working directory are readable too (skill paths included).".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -388,13 +388,15 @@ impl Tool for ReadTool {
                 Err(message) => return error(&format!("read {path}"), &message),
             };
             let selected = match stream_range(file, offset, limit, &cancel).await {
-                Ok(content) => content,
+                Ok(Selected::Text(content)) => content,
+                Ok(Selected::Image(bytes)) => return image_output(bytes, &path).await,
                 Err(message) => return error(&format!("read {path}"), &message),
             };
             return ToolOutput {
                 content: selected,
                 is_error: false,
                 summary: format!("read {path}"),
+                images: Vec::new(),
             };
         }
         #[cfg(unix)]
@@ -413,7 +415,8 @@ impl Tool for ReadTool {
         #[cfg(not(unix))]
         let file: fs::File = unreachable!("non-Unix reads fail closed before opening a path");
         let selected = match stream_range(file, offset, limit, &cancel).await {
-            Ok(content) => content,
+            Ok(Selected::Text(content)) => content,
+            Ok(Selected::Image(bytes)) => return image_output(bytes, &path).await,
             Err(message) => return error(&format!("read {path}"), &message),
         };
 
@@ -426,6 +429,7 @@ impl Tool for ReadTool {
             content: selected,
             is_error: false,
             summary: format!("read {path}"),
+            images: Vec::new(),
         }
     }
 }
@@ -446,18 +450,68 @@ impl ReadTool {
     }
 }
 
+/// What a read produced: lines of text, or the bytes of an image file.
+enum Selected {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+/// Prepare an image for the model, off the async runtime because decoding and
+/// resizing are CPU-bound.
+async fn image_output(bytes: Vec<u8>, path: &str) -> ToolOutput {
+    let summary = format!("read {path}");
+    let outcome = tokio::task::spawn_blocking(move || {
+        let prepared = crate::image::prepare(bytes.clone());
+        let note = match &prepared {
+            Ok(Some(image)) => crate::image::animation_note(&bytes, image),
+            _ => None,
+        };
+        (prepared, note)
+    })
+    .await;
+    match outcome {
+        Ok((Ok(Some(image)), note)) => ToolOutput {
+            content: match note {
+                Some(note) => format!("Read image file {path} ({}); {note}", image.media_type),
+                None => format!("Read image file {path} ({})", image.media_type),
+            },
+            is_error: false,
+            summary,
+            images: vec![image],
+        },
+        Ok((Ok(None), _)) => error(&summary, "unsupported image format"),
+        Ok((Err(message), _)) => error(&summary, &format!("cannot read {path}: {message}")),
+        Err(_) => error(&summary, "image processing failed"),
+    }
+}
+
 async fn stream_range(
     mut file: fs::File,
     offset: usize,
     limit: Option<usize>,
     cancel: &CancellationToken,
-) -> Result<String, String> {
+) -> Result<Selected, String> {
     let mut prefix = vec![0; 8 * 1024];
     let prefix_len = file
         .read(&mut prefix)
         .await
         .map_err(|error| format!("cannot read file: {error}"))?;
     prefix.truncate(prefix_len);
+    // Contents decide, not the extension: images are returned to the model
+    // instead of being rejected as binary.
+    if crate::image::is_image(&prefix) {
+        let mut bytes = prefix;
+        let remaining = crate::image::MAX_FILE_BYTES.saturating_sub(bytes.len() as u64) + 1;
+        (&mut file)
+            .take(remaining)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| format!("cannot read file: {error}"))?;
+        if bytes.len() as u64 > crate::image::MAX_FILE_BYTES {
+            return Err("image file is too large".into());
+        }
+        return Ok(Selected::Image(bytes));
+    }
     if prefix.contains(&0) {
         return Err("binary file not supported".into());
     }
@@ -550,7 +604,7 @@ async fn stream_range(
             )),
         }
     }
-    Ok(text)
+    Ok(Selected::Text(text))
 }
 
 fn optional_positive(args: &Value, name: &str) -> Result<Option<usize>, String> {
@@ -571,6 +625,7 @@ fn error(summary: &str, content: &str) -> ToolOutput {
         content: content.to_owned(),
         is_error: true,
         summary: summary.to_owned(),
+        images: Vec::new(),
     }
 }
 
@@ -684,6 +739,23 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn image_files_come_back_as_images_whatever_their_name() {
+        let dir = tempdir().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.path().join("photo.dat"), png.into_inner()).unwrap();
+        let output = ReadTool::with_workspace_root(dir.path())
+            .execute(json!({"path": "photo.dat"}), CancellationToken::new())
+            .await;
+        assert!(!output.is_error, "{}", output.content);
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].media_type, "image/png");
+        assert!(output.content.contains("image/png"));
+    }
+
     #[tokio::test]
     async fn rejects_binary_and_missing_files() {
         let dir = tempdir().unwrap();

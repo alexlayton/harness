@@ -33,6 +33,7 @@ impl Tool for CountingTool {
             content: args["value"].to_string(),
             is_error: false,
             summary: "counted callback".into(),
+            images: Vec::new(),
         }
     }
 }

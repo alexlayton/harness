@@ -299,11 +299,13 @@ impl Tool for OutlineTool {
                 content,
                 is_error: false,
                 summary,
+                images: Vec::new(),
             },
             Err(content) => ToolOutput {
                 content,
                 is_error: true,
                 summary,
+                images: Vec::new(),
             },
         }
     }

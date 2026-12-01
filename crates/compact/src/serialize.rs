@@ -134,6 +134,19 @@ pub(crate) fn serialize_record(event: &SessionEvent, max_tool_result_chars: usiz
             let body = truncate_for_summary(content, max_tool_result_chars);
             format!("[Tool result {status}]: ({tool_call_id}) {body}")
         }
+        SessionEvent::ToolImages {
+            tool_call_id,
+            images,
+        } => images
+            .iter()
+            .map(|image| {
+                format!(
+                    "[Tool result image]: ({tool_call_id}) {}",
+                    image_marker(&image.media_type, image.description.as_deref())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         SessionEvent::CompactionSummary { summary, .. } => {
             if summary.trim().is_empty() {
                 String::new()
@@ -216,12 +229,30 @@ fn serialize_embedded_tool_result(
     format!("[Tool result {status}]: ({tool_call_id}) {body}")
 }
 
+/// Text stand-in for an image in a summarizer transcript.
+pub(crate) fn image_marker(media_type: &str, description: Option<&str>) -> String {
+    match description {
+        Some(text) => format!(
+            "[image attached ({media_type}): {}]",
+            truncate_for_summary(text, 1_000)
+        ),
+        None => format!("[image attached ({media_type})]"),
+    }
+}
+
 fn message_joined_text(message: &StoredMessage) -> Option<String> {
     let text = message
         .content
         .iter()
         .filter_map(|content| match content {
-            StoredContent::Text { text } => Some(text.as_str()),
+            StoredContent::Text { text } => Some(text.clone()),
+            // The summarizer cannot see pixels, so say an image existed (and
+            // what a vision model made of it) instead of dropping it silently.
+            StoredContent::Image {
+                media_type,
+                description,
+                ..
+            } => Some(image_marker(media_type, description.as_deref())),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -586,6 +617,28 @@ mod tests {
         assert_eq!(
             format_file_operations(&FileOperations::default()),
             String::new()
+        );
+    }
+
+    #[test]
+    fn user_images_leave_a_marker_in_the_transcript() {
+        let message = StoredMessage {
+            role: session::StoredRole::User,
+            content: vec![
+                StoredContent::Text {
+                    text: "why red?".into(),
+                },
+                StoredContent::Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    description: Some("a red button".into()),
+                },
+            ],
+        };
+        let line = serialize_record(&SessionEvent::UserMessage { message }, 100);
+        assert_eq!(
+            line,
+            "[User]: why red? [image attached (image/png): a red button]"
         );
     }
 
