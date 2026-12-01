@@ -600,7 +600,9 @@ fn message_text(message: &StoredMessage) -> String {
         .filter_map(|content| match content {
             StoredContent::Text { text } | StoredContent::Reasoning { text } => Some(text.as_str()),
             StoredContent::ToolResult { content, .. } => Some(content.as_str()),
-            StoredContent::ToolCall { .. } | StoredContent::Opaque { .. } => None,
+            StoredContent::ToolCall { .. }
+            | StoredContent::Opaque { .. }
+            | StoredContent::Image { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")

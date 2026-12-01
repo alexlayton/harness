@@ -269,6 +269,15 @@ pub enum StoredContent {
         #[serde(default)]
         is_error: bool,
     },
+    /// User-attached image (base64 inline) plus an optional vision-model
+    /// description reused for text-only models.
+    #[serde(rename = "image")]
+    Image {
+        media_type: String,
+        data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 /// Serializable form of an `llm::Message`.
@@ -329,6 +338,11 @@ impl From<&Content> for StoredContent {
                 content: content.clone(),
                 is_error: *is_error,
             },
+            Content::Image(image) => Self::Image {
+                media_type: image.media_type.clone(),
+                data: image.data.clone(),
+                description: image.description.clone(),
+            },
         }
     }
 }
@@ -357,6 +371,15 @@ impl From<StoredContent> for Content {
                 content,
                 is_error,
             },
+            StoredContent::Image {
+                media_type,
+                data,
+                description,
+            } => Content::Image(llm::ImageData {
+                media_type,
+                data,
+                description,
+            }),
         }
     }
 }
@@ -1509,7 +1532,9 @@ pub fn snapshot_entries(session: &Session) -> Vec<SessionSnapshotEntry> {
                             }
                             reasoning.push_str(text);
                         }
-                        StoredContent::ToolResult { .. } | StoredContent::Opaque { .. } => {}
+                        StoredContent::ToolResult { .. }
+                        | StoredContent::Opaque { .. }
+                        | StoredContent::Image { .. } => {}
                     }
                 }
                 if !markdown.is_empty() || !reasoning.is_empty() {
