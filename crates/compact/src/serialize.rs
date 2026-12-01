@@ -134,6 +134,19 @@ pub(crate) fn serialize_record(event: &SessionEvent, max_tool_result_chars: usiz
             let body = truncate_for_summary(content, max_tool_result_chars);
             format!("[Tool result {status}]: ({tool_call_id}) {body}")
         }
+        SessionEvent::ToolImages {
+            tool_call_id,
+            images,
+        } => images
+            .iter()
+            .map(|image| {
+                format!(
+                    "[Tool result image]: ({tool_call_id}) {}",
+                    image_marker(&image.media_type, image.description.as_deref())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         SessionEvent::CompactionSummary { summary, .. } => {
             if summary.trim().is_empty() {
                 String::new()

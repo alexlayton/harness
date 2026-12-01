@@ -252,6 +252,7 @@ fn scan_cut_points(live: &[&SessionEventRecord]) -> (Vec<usize>, bool) {
             | SessionEvent::Usage { .. }
             | SessionEvent::MetadataChange { .. }
             | SessionEvent::CompactionSummary { .. }
+            | SessionEvent::ToolImages { .. }
             | SessionEvent::Unknown { .. } => {}
         }
     }
