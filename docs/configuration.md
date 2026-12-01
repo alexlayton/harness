@@ -414,6 +414,21 @@ text-only; Claude and ChatGPT Codex models are assumed to accept images unless
 the catalogue lists them as text-only. `HARNESS_MODELS_DEV=off` disables the
 catalogue.
 
+Tools can return images too. `read` returns PNG, JPEG, GIF and WebP files as
+images (judged by contents, not extension), MCP image results are passed
+through, and a `codemode` snippet attaches up to four images returned by the
+tools it calls, so one snippet can capture a picture with a command and look at
+it:
+
+```python
+tools["bash"](command="imagesnap -w 1 /tmp/cam.jpg")
+tools["read"](path="/tmp/cam.jpg")
+```
+
+For a text-only model, tool images are described by the vision model when one
+is set, and otherwise replaced with a short placeholder; the tool call itself
+never fails.
+
 With a text-only model and no `[vision].model`, a prompt that contains an image
 is rejected and nothing is sent or saved. Custom providers must opt in with
 `images = true`, because local servers do not advertise what their models
