@@ -133,6 +133,10 @@ impl Provider for OpenAiCodexProvider {
     fn name(&self) -> &'static str {
         PROVIDER_NAME
     }
+    /// Every supported Codex model is a multimodal GPT model.
+    fn supports_images(&self, _model: &str) -> bool {
+        true
+    }
     async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
         if !CODEX_MODELS.iter().any(|model| model.id == request.model)
             && crate::catalog::remote_model(crate::catalog::OPENAI_CODEX, &request.model).is_none()

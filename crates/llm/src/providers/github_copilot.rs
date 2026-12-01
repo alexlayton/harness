@@ -657,6 +657,11 @@ impl Provider for GithubCopilotProvider {
         PROVIDER_NAME
     }
 
+    fn supports_images(&self, model: &str) -> bool {
+        crate::catalog::remote_model(crate::catalog::GITHUB_COPILOT, model)
+            .is_some_and(|remote| remote.images)
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
         let model = route_for_model(&req.model).ok_or_else(|| {
             LlmError::Parse(format!(

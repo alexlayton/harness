@@ -45,6 +45,13 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Whether `model` accepts image input. Defaults to `false` so an
+    /// unknown model is treated as text-only and never receives an image it
+    /// would reject; providers with knowledge of their models override it.
+    fn supports_images(&self, _model: &str) -> bool {
+        false
+    }
+
     /// The provider this one decorates, when it is a pure wrapper (for
     /// example secret masking). Lets a host replace a decorator instead of
     /// stacking a second one on top of it.

@@ -153,6 +153,10 @@ impl Provider for AnthropicSubscriptionProvider {
     fn name(&self) -> &'static str {
         "anthropic-claude"
     }
+    /// Every Claude model on the subscription accepts images.
+    fn supports_images(&self, _model: &str) -> bool {
+        true
+    }
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
         let builtin = SUBSCRIPTION_MODELS
             .iter()

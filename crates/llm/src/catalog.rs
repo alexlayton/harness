@@ -37,7 +37,7 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// The whole models.dev document is larger than typical metadata bodies.
 const MAX_CATALOGUE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_FILE_NAME: &str = "models.json";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 /// Claude models released before this predate the subscription catalogue
 /// (and the built-in table already covers everything after it that matters).
 const CLAUDE_MIN_RELEASE: &str = "2025-09-01";
@@ -83,6 +83,10 @@ pub struct RemoteModel {
     /// completions, models.dev's default for OpenAI-compatible models).
     #[serde(default)]
     pub dialect: Option<String>,
+    /// Whether the model accepts image input (`modalities.input` lists
+    /// `image`). Absent in older caches, so it defaults to `false`.
+    #[serde(default)]
+    pub images: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -115,6 +119,14 @@ struct WireModel {
     limit: Option<WireLimit>,
     #[serde(default)]
     provider: Option<WireProvider>,
+    #[serde(default)]
+    modalities: Option<WireModalities>,
+}
+
+#[derive(Deserialize)]
+struct WireModalities {
+    #[serde(default)]
+    input: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +149,10 @@ struct WireLimit {
     context: Option<u64>,
     #[serde(default)]
     output: Option<u64>,
+}
+
+fn images_in(modalities: Option<&WireModalities>) -> bool {
+    modalities.is_some_and(|m| m.input.iter().any(|kind| kind == "image"))
 }
 
 impl WireModel {
@@ -165,6 +181,7 @@ impl WireModel {
             max_output: self.limit.and_then(|limit| limit.output),
             reasoning: self.reasoning,
             dialect,
+            images: images_in(self.modalities.as_ref()),
         }
     }
 
@@ -568,6 +585,7 @@ mod tests {
             max_output: None,
             reasoning: false,
             dialect: None,
+            images: false,
         };
         let merged = merge_models(builtin, &[remote("new", 9), remote("a", 5), remote("b", 7)]);
         let ids: Vec<_> = merged.iter().map(|m| m.id.as_str()).collect();

@@ -14,6 +14,7 @@ pub struct OpenAiCompatibleProvider {
     name: String,
     chat: OpenAiChatClient,
     context_window: Option<u64>,
+    images: bool,
 }
 
 impl OpenAiCompatibleProvider {
@@ -33,7 +34,15 @@ impl OpenAiCompatibleProvider {
             name: name.into(),
             chat: OpenAiChatClient::with_headers(base_url, api_key, headers),
             context_window,
+            images: false,
         }
+    }
+
+    /// Declare that every model on this endpoint accepts image input. Local
+    /// servers do not advertise modalities, so the user opts in.
+    pub fn with_images(mut self, images: bool) -> Self {
+        self.images = images;
+        self
     }
 }
 
@@ -56,5 +65,9 @@ impl Provider for OpenAiCompatibleProvider {
 
     fn context_window_hint(&self) -> Option<u64> {
         self.context_window
+    }
+
+    fn supports_images(&self, _model: &str) -> bool {
+        self.images
     }
 }

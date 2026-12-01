@@ -591,6 +591,10 @@ impl Provider for MaskingProvider {
         self.inner.context_window_hint()
     }
 
+    fn supports_images(&self, model: &str) -> bool {
+        self.inner.supports_images(model)
+    }
+
     async fn subscription_usage(&self) -> Result<Option<SubscriptionUsage>, LlmError> {
         let usage = self
             .inner
