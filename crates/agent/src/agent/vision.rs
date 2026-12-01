@@ -444,7 +444,9 @@ mod tests {
     }
 
     /// Tool that returns a tiny PNG, like a camera snapshot.
-    struct Snap;
+    struct Snap {
+        fail: bool,
+    }
 
     #[async_trait::async_trait]
     impl tools::Tool for Snap {
@@ -470,7 +472,7 @@ mod tests {
         ) -> tools::ToolOutput {
             tools::ToolOutput {
                 content: "took a picture".into(),
-                is_error: false,
+                is_error: self.fail,
                 summary: "snap".into(),
                 images: vec![ImageData {
                     media_type: "image/png".into(),
@@ -525,7 +527,11 @@ mod tests {
         }
     }
 
-    async fn run_snap(model: &str, vision: Option<VisionTarget>) -> Vec<CompletionRequest> {
+    async fn run_snap(
+        model: &str,
+        vision: Option<VisionTarget>,
+        fail: bool,
+    ) -> Vec<CompletionRequest> {
         let provider = Arc::new(ToolCaller {
             seeing: "vision",
             main_calls: Mutex::new(0),
@@ -539,7 +545,7 @@ mod tests {
         drop(input_tx);
         Agent::new(
             provider.clone(),
-            ToolRegistry::new(vec![Box::new(Snap)]),
+            ToolRegistry::new(vec![Box::new(Snap { fail })]),
             model,
             CancellationToken::new(),
         )
@@ -559,11 +565,25 @@ mod tests {
 
     #[tokio::test]
     async fn tool_images_reach_an_image_capable_model() {
-        let requests = run_snap("vision", None).await;
+        let requests = run_snap("vision", None, false).await;
         let last = requests.last().unwrap();
         assert!(matches!(
             tool_message(last).content.as_slice(),
             [Content::ToolResult { .. }, Content::Image(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn images_on_error_results_are_kept() {
+        // A codemode snippet that fails after taking a picture still delivers it.
+        let requests = run_snap("vision", None, true).await;
+        let last = requests.last().unwrap();
+        assert!(matches!(
+            tool_message(last).content.as_slice(),
+            [
+                Content::ToolResult { is_error: true, .. },
+                Content::Image(_)
+            ]
         ));
     }
 
@@ -573,7 +593,7 @@ mod tests {
             provider: None,
             model: "vision".into(),
         };
-        let requests = run_snap("text", Some(target)).await;
+        let requests = run_snap("text", Some(target), false).await;
         let last = requests.last().unwrap();
         match tool_message(last).content.as_slice() {
             [Content::ToolResult { content, .. }] => assert!(content.contains("a desk")),
@@ -583,7 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_images_without_a_vision_model_leave_a_placeholder() {
-        let requests = run_snap("text", None).await;
+        let requests = run_snap("text", None, false).await;
         match tool_message(requests.last().unwrap()).content.as_slice() {
             [Content::ToolResult { content, .. }] => assert!(content.contains("image omitted")),
             other => panic!("unexpected {other:?}"),

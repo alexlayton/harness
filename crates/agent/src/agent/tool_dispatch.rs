@@ -798,17 +798,16 @@ impl Agent {
                     is_error: call_outcome.output.is_error,
                 }];
                 // Images ride in the same tool message, after their result.
-                let images = if call_outcome.output.is_error {
-                    Vec::new()
-                } else {
-                    self.describe_tool_images(
+                // Error results keep theirs too: a codemode snippet that fails
+                // after taking a picture still delivers the picture.
+                let images = self
+                    .describe_tool_images(
                         &call_outcome.output.summary,
                         call_outcome.output.images,
                         events,
                         cancel,
                     )
-                    .await
-                };
+                    .await;
                 if !images.is_empty() {
                     self.persist_event(
                         SessionEvent::ToolImages {

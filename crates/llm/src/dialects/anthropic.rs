@@ -178,6 +178,9 @@ fn system_text(req: &CompletionRequest) -> String {
 pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
     let mut result = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
+    // Error results cannot carry images on this API, so theirs follow the
+    // whole run of results as extra blocks of the same user message.
+    let mut trailing_images: Vec<Value> = Vec::new();
 
     for message in messages {
         if message.role == Role::Tool {
@@ -193,23 +196,21 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                         "content": content,
                         "is_error": is_error,
                     })),
-                    // An image after a result belongs to that result. Error
-                    // results cannot carry images on this API, so they are
-                    // dropped there rather than failing the request.
-                    Content::Image(image) => {
-                        if let Some(result) = pending_tool_results.last_mut()
-                            && result["is_error"] == json!(false)
-                        {
+                    // An image after a result belongs to that result.
+                    Content::Image(image) => match pending_tool_results.last_mut() {
+                        Some(result) if result["is_error"] == json!(false) => {
                             attach_tool_image(result, image);
                         }
-                    }
+                        Some(_) => trailing_images.push(image_block(image)),
+                        None => {}
+                    },
                     _ => {}
                 }
             }
             continue;
         }
 
-        flush_tool_results(&mut result, &mut pending_tool_results);
+        flush_tool_results(&mut result, &mut pending_tool_results, &mut trailing_images);
         match message.role {
             Role::System => {}
             Role::User => {
@@ -253,7 +254,7 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
             Role::Tool => unreachable!(),
         }
     }
-    flush_tool_results(&mut result, &mut pending_tool_results);
+    flush_tool_results(&mut result, &mut pending_tool_results, &mut trailing_images);
     result
 }
 
@@ -268,20 +269,31 @@ fn attach_tool_image(result: &mut Value, image: &crate::ImageData) {
         Value::Array(blocks) => blocks,
         _ => Vec::new(),
     };
-    blocks.push(json!({
+    blocks.push(image_block(image));
+    result["content"] = Value::Array(blocks);
+}
+
+fn image_block(image: &crate::ImageData) -> Value {
+    json!({
         "type": "image",
         "source": {
             "type": "base64",
             "media_type": image.media_type,
             "data": image.data,
         },
-    }));
-    result["content"] = Value::Array(blocks);
+    })
 }
 
-fn flush_tool_results(result: &mut Vec<Value>, pending: &mut Vec<Value>) {
+fn flush_tool_results(result: &mut Vec<Value>, pending: &mut Vec<Value>, images: &mut Vec<Value>) {
     if pending.is_empty() {
         return;
+    }
+    if !images.is_empty() {
+        pending.push(json!({
+            "type": "text",
+            "text": "(image attached from a failed tool result)",
+        }));
+        pending.append(images);
     }
     result.push(json!({ "role": "user", "content": std::mem::take(pending) }));
 }

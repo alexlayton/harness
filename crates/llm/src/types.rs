@@ -528,4 +528,18 @@ mod image_wire_tests {
             other => panic!("unexpected {other:?}"),
         }
     }
+
+    #[test]
+    fn anthropic_moves_error_result_images_after_the_results() {
+        let mut messages = tool_messages();
+        if let Content::ToolResult { is_error, .. } = &mut messages[1].content[0] {
+            *is_error = true;
+        }
+        let wire = anthropic::convert_messages(&messages);
+        let blocks = wire[1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result");
+        // The error result itself stays text; the image follows it.
+        assert!(blocks[0]["content"].is_string());
+        assert_eq!(blocks.last().unwrap()["type"], "image");
+    }
 }
