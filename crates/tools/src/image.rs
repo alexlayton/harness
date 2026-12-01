@@ -18,6 +18,17 @@ const MAX_BASE64_BYTES: usize = 4_500_000;
 /// Refuse to read pathological files into memory.
 pub const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
+/// [`prepare`] for base64 input (for example an MCP image block).
+pub fn prepare_base64(data: &str) -> Result<Option<ImageData>, String> {
+    if data.len() as u64 > MAX_FILE_BYTES.div_ceil(3) * 4 {
+        return Err("image is too large".into());
+    }
+    let bytes = STANDARD
+        .decode(data.trim())
+        .map_err(|error| format!("invalid base64: {error}"))?;
+    prepare(bytes)
+}
+
 /// True when the leading bytes are a supported image format.
 pub fn is_image(bytes: &[u8]) -> bool {
     sniff(bytes).is_some()
