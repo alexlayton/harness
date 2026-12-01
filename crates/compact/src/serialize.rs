@@ -164,7 +164,7 @@ fn serialize_assistant_message(message: &StoredMessage, max_tool_result_chars: u
             StoredContent::Text { text: value } => text.push(value.clone()),
             StoredContent::Reasoning { text: value } => reasoning.push(value.clone()),
             // Opaque continuation state is intentionally excluded from summary prose.
-            StoredContent::Opaque { .. } => {}
+            StoredContent::Opaque { .. } | StoredContent::Image { .. } => {}
             StoredContent::ToolCall {
                 name, arguments, ..
             } => {
