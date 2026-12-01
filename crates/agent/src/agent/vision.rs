@@ -149,7 +149,7 @@ async fn describe_image(
     image: &ImageData,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
-    let request = CompletionRequest {
+    let request = |reasoning: llm::ReasoningPolicy, max_tokens: u32| CompletionRequest {
         model: model.to_owned(),
         system: Some(DESCRIBE_SYSTEM.to_owned()),
         messages: vec![Message {
@@ -165,16 +165,40 @@ async fn describe_image(
             ],
         }],
         tools: Vec::new(),
-        max_tokens: Some(2048),
+        max_tokens: Some(max_tokens),
         temperature: None,
-        reasoning: llm::ReasoningPolicy::Off,
+        reasoning,
         session_id: None,
         reasoning_summary: llm::ReasoningSummary::None,
     };
     let on_retry: RetryCallback = Arc::new(|_, _| {});
-    let mut stream = tokio::select! {
-        _ = cancel.cancelled() => return Err("cancelled".into()),
-        result = provider.stream_with_retry(&request, on_retry) => result.map_err(|e| e.to_string())?,
+    // Prefer no reasoning, which is cheapest. Some models (adaptive-thinking
+    // Claude models) reject `Off`, so a failed open is retried once with the
+    // lowest effort, leaving room in the budget for the thinking tokens.
+    let mut stream = None;
+    let mut last_error = String::new();
+    for (reasoning, max_tokens) in [
+        (llm::ReasoningPolicy::Off, 2048),
+        (
+            llm::ReasoningPolicy::Effort(llm::ReasoningEffort::Minimal),
+            4096,
+        ),
+    ] {
+        let request = request(reasoning, max_tokens);
+        let opened = tokio::select! {
+            _ = cancel.cancelled() => return Err("cancelled".into()),
+            result = provider.stream_with_retry(&request, on_retry.clone()) => result,
+        };
+        match opened {
+            Ok(opened) => {
+                stream = Some(opened);
+                break;
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    let Some(mut stream) = stream else {
+        return Err(last_error);
     };
     let mut text = String::new();
     loop {
@@ -320,5 +344,60 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(|text| text.contains("a red button")));
+    }
+    /// Rejects `ReasoningPolicy::Off` like an adaptive-thinking model.
+    struct RejectsOff(Mutex<Vec<llm::ReasoningPolicy>>);
+
+    #[async_trait::async_trait]
+    impl Provider for RejectsOff {
+        fn name(&self) -> &str {
+            "adaptive"
+        }
+        fn supports_images(&self, _model: &str) -> bool {
+            true
+        }
+        async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
+            self.0.lock().unwrap().push(request.reasoning);
+            if request.reasoning == llm::ReasoningPolicy::Off {
+                return Err(LlmError::Parse("Off is unsupported".into()));
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(StreamEvent::TextDelta("a chart".into())),
+                Ok(StreamEvent::Done {
+                    usage: None,
+                    stop_reason: None,
+                }),
+            ])))
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn description_retries_when_a_model_rejects_reasoning_off() {
+        let provider = Arc::new(RejectsOff(Mutex::new(Vec::new())));
+        let image = ImageData {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+            description: None,
+        };
+        let text = describe_image(
+            provider.clone(),
+            "m",
+            "what is this",
+            &image,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(text, "a chart");
+        assert_eq!(
+            *provider.0.lock().unwrap(),
+            [
+                llm::ReasoningPolicy::Off,
+                llm::ReasoningPolicy::Effort(llm::ReasoningEffort::Minimal)
+            ]
+        );
     }
 }
