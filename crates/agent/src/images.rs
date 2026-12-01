@@ -109,6 +109,35 @@ fn sniff(bytes: &[u8]) -> Option<(ImageFormat, &'static str)> {
     }
 }
 
+/// True when the bytes are an animated GIF, WebP, or APNG.
+fn is_animated(bytes: &[u8], format: ImageFormat) -> bool {
+    use image::AnimationDecoder;
+    let cursor = Cursor::new(bytes);
+    match format {
+        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(cursor)
+            .map(|decoder| decoder.into_frames().take(2).count() > 1)
+            .unwrap_or(false),
+        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(cursor)
+            .map(|decoder| decoder.has_animation())
+            .unwrap_or(false),
+        ImageFormat::Png => image::codecs::png::PngDecoder::new(cursor)
+            .map(|decoder| decoder.is_apng().unwrap_or(false))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// A note for the user when preparing `original` flattened an animation.
+///
+/// Shrinking re-encodes as a still PNG or JPEG, which keeps only the first
+/// frame; sending that silently would make the model answer about a different
+/// picture than the one the user has. Unchanged bytes keep their animation.
+fn animation_note(original: &[u8], prepared: &ImageData) -> Option<&'static str> {
+    let (format, media_type) = sniff(original)?;
+    (prepared.media_type != media_type && is_animated(original, format))
+        .then_some("animation reduced to its first frame to fit the size limits")
+}
+
 /// Encode bytes as an attachment, shrinking when over the dimension or size
 /// budget. Unchanged bytes are sent as-is so small images are never
 /// re-encoded lossily.
@@ -205,8 +234,12 @@ pub fn extract_prompt_images(text: &str, root: &Path) -> PromptImages {
                 continue;
             }
         };
+        let original = bytes.clone();
         match prepare(bytes) {
             Ok(Some(image)) => {
+                if let Some(note) = animation_note(&original, &image) {
+                    found.warnings.push(format!("{}: {note}", path.display()));
+                }
                 found.images.push(image);
                 found.paths.push(path.display().to_string());
             }
@@ -250,6 +283,39 @@ mod tests {
         assert_eq!(found.images.len(), 1);
         assert_eq!(found.images[0].media_type, "image/png");
         assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn flattening_an_animation_is_reported() {
+        use image::codecs::gif::GifEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for _ in 0..2 {
+                let frame = image::Frame::new(image::RgbaImage::new(3000, 8));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        std::fs::write(dir.path().join("big.gif"), &gif).unwrap();
+        std::fs::write(dir.path().join("small.gif"), {
+            let mut small = Vec::new();
+            let mut encoder = GifEncoder::new(&mut small);
+            for _ in 0..2 {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::new(4, 4)))
+                    .unwrap();
+            }
+            drop(encoder);
+            small
+        })
+        .unwrap();
+        let found = extract_prompt_images("big.gif small.gif", dir.path());
+        assert_eq!(found.images.len(), 2);
+        // Only the oversized one had to be flattened; the small one stays a GIF.
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("big.gif"));
+        assert_eq!(found.images[1].media_type, "image/gif");
     }
 
     #[test]
