@@ -34,6 +34,15 @@ const MAX_SALVAGED_BYTES: usize = 24 * 1024;
 /// later request, so a loop that snaps frames cannot flood the window.
 const MAX_ATTACHED_IMAGES: usize = 4;
 
+/// What a snippet has produced so far that must survive its failure.
+#[derive(Default)]
+struct Salvage {
+    /// Successful nested-call output, echoed back when the snippet fails.
+    text: Vec<String>,
+    /// Images from nested calls, attached to the result either way.
+    images: Vec<llm::ImageData>,
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -433,6 +442,11 @@ impl Codemode {
         let mut guidelines = vec![
             "Use codemode instead of bash for Python computation; batch dependent tool calls into one snippet and return only what the answer needs. Do not blindly replay a failed snippet: earlier calls may have changed state.".to_owned(),
         ];
+        if entries.iter().any(|entry| entry.name == "read") {
+            guidelines.push(
+                "To look at an image (a screenshot, or a photo another command saved to a file), call tools[\"read\"](path=...) in the same snippet; images returned by nested calls are shown to you with the snippet result (up to 4), and the snippet itself only sees text about them.".to_owned(),
+            );
+        }
         if entries.iter().any(|entry| entry.origin.is_some()) {
             guidelines.push(
                 "When the user names a tool, service or MCP server, or a task fits one in the MCP server roster, call it via codemode (`tools[...]`) instead of a shell CLI of the same name. If unsure, inspect `TOOLS` before using bash.".to_owned(),
@@ -627,13 +641,12 @@ impl Codemode {
         let _cancel_on_drop = workflow_cancel.clone().drop_guard();
         let printed: Printed = Arc::new(Mutex::new(String::new()));
         let mut audit = Vec::new();
-        let mut salvaged = Vec::new();
-        let mut attached: Vec<llm::ImageData> = Vec::new();
+        let mut salvage = Salvage::default();
         let deadline = tokio::time::Instant::now() + WALL_LIMIT;
         let result = tokio::select! {
             biased;
             _ = workflow_cancel.cancelled() => Err("cancelled; an unfinished nested call may have applied changes".into()),
-            result = tokio::time::timeout_at(deadline, self.drive(code.to_owned(), &printed, &mut audit, &mut salvaged, &mut attached, &workflow_cancel, executor)) => {
+            result = tokio::time::timeout_at(deadline, self.drive(code.to_owned(), &printed, &mut audit, &mut salvage, &workflow_cancel, executor)) => {
                 result.unwrap_or_else(|_| Err("codemode elapsed-time limit exceeded; an unfinished nested call may have applied changes".into()))
             }
         };
@@ -644,11 +657,13 @@ impl Codemode {
                 // The dropped drive future may have left an interpreter step
                 // running; recover what it had printed so far.
                 let printed = recover_printed(&printed).await;
-                let mut output =
-                    failure(&format_error(&error, &audit, &salvaged, &printed), summary);
+                let mut output = failure(
+                    &format_error(&error, &audit, &salvage.text, &printed),
+                    summary,
+                );
                 // Pictures already taken are real results even if the
                 // snippet failed afterwards.
-                output.images = attached;
+                output.images = salvage.images;
                 return output;
             }
         };
@@ -678,10 +693,10 @@ impl Codemode {
                 content,
                 is_error: false,
                 summary,
-                images: attached,
+                images: salvage.images,
             },
             Err(error) => failure(
-                &format_error(&error, &audit, &salvaged, &printed_for_error),
+                &format_error(&error, &audit, &salvage.text, &printed_for_error),
                 summary,
             ),
         }
@@ -692,8 +707,7 @@ impl Codemode {
         code: String,
         printed: &Printed,
         audit: &mut Vec<String>,
-        salvaged: &mut Vec<String>,
-        attached: &mut Vec<llm::ImageData>,
+        salvage: &mut Salvage,
         cancel: &CancellationToken,
         executor: &dyn CodemodeExecutor,
     ) -> Result<MontyObject, String> {
@@ -802,15 +816,15 @@ impl Codemode {
                             // the snippet sees only text about them.
                             let images = std::mem::take(&mut output.images);
                             let total = images.len();
-                            let room = MAX_ATTACHED_IMAGES.saturating_sub(attached.len());
-                            attached.extend(images.into_iter().take(room));
+                            let room = MAX_ATTACHED_IMAGES.saturating_sub(salvage.images.len());
+                            salvage.images.extend(images.into_iter().take(room));
                             if total > room {
                                 output.content.push_str(&format!(
                                     "\n[{} image(s) not attached: at most {MAX_ATTACHED_IMAGES} per codemode block]",
                                     total - room
                                 ));
                             }
-                            let used: usize = salvaged.iter().map(String::len).sum();
+                            let used: usize = salvage.text.iter().map(String::len).sum();
                             let room = MAX_SALVAGED_BYTES.saturating_sub(used);
                             if room > 0 {
                                 let mut text = output.content.clone();
@@ -818,7 +832,9 @@ impl Codemode {
                                     text.truncate(text.floor_char_boundary(room));
                                     text.push_str("\n[truncated]");
                                 }
-                                salvaged.push(format!("{}: {name}\n{text}", audit.len()));
+                                salvage
+                                    .text
+                                    .push(format!("{}: {name}\n{text}", audit.len()));
                             }
                         }
                         let result = if output.is_error {
