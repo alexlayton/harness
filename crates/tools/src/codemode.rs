@@ -30,6 +30,9 @@ const MAX_CATALOG_BYTES: usize = 512 * 1024;
 /// fails. Without them the model has to replay every earlier call (and pay a
 /// round trip) just to recover results that were already computed.
 const MAX_SALVAGED_BYTES: usize = 24 * 1024;
+/// Images one snippet may attach to its result. Each costs context on every
+/// later request, so a loop that snaps frames cannot flood the window.
+const MAX_ATTACHED_IMAGES: usize = 4;
 
 #[cfg(test)]
 mod tests;
@@ -625,11 +628,12 @@ impl Codemode {
         let printed: Printed = Arc::new(Mutex::new(String::new()));
         let mut audit = Vec::new();
         let mut salvaged = Vec::new();
+        let mut attached: Vec<llm::ImageData> = Vec::new();
         let deadline = tokio::time::Instant::now() + WALL_LIMIT;
         let result = tokio::select! {
             biased;
             _ = workflow_cancel.cancelled() => Err("cancelled; an unfinished nested call may have applied changes".into()),
-            result = tokio::time::timeout_at(deadline, self.drive(code.to_owned(), &printed, &mut audit, &mut salvaged, &workflow_cancel, executor)) => {
+            result = tokio::time::timeout_at(deadline, self.drive(code.to_owned(), &printed, &mut audit, &mut salvaged, &mut attached, &workflow_cancel, executor)) => {
                 result.unwrap_or_else(|_| Err("codemode elapsed-time limit exceeded; an unfinished nested call may have applied changes".into()))
             }
         };
@@ -640,7 +644,12 @@ impl Codemode {
                 // The dropped drive future may have left an interpreter step
                 // running; recover what it had printed so far.
                 let printed = recover_printed(&printed).await;
-                return failure(&format_error(&error, &audit, &salvaged, &printed), summary);
+                let mut output =
+                    failure(&format_error(&error, &audit, &salvaged, &printed), summary);
+                // Pictures already taken are real results even if the
+                // snippet failed afterwards.
+                output.images = attached;
+                return output;
             }
         };
         // Formatting is also computation: shared values can have enormous
@@ -669,7 +678,7 @@ impl Codemode {
                 content,
                 is_error: false,
                 summary,
-                images: Vec::new(),
+                images: attached,
             },
             Err(error) => failure(
                 &format_error(&error, &audit, &salvaged, &printed_for_error),
@@ -684,6 +693,7 @@ impl Codemode {
         printed: &Printed,
         audit: &mut Vec<String>,
         salvaged: &mut Vec<String>,
+        attached: &mut Vec<llm::ImageData>,
         cancel: &CancellationToken,
         executor: &dyn CodemodeExecutor,
     ) -> Result<MontyObject, String> {
@@ -788,6 +798,18 @@ impl Codemode {
                             output.content.push_str("\n[output truncated]");
                         }
                         if !output.is_error {
+                            // Images go to the model with the final result;
+                            // the snippet sees only text about them.
+                            let images = std::mem::take(&mut output.images);
+                            let total = images.len();
+                            let room = MAX_ATTACHED_IMAGES.saturating_sub(attached.len());
+                            attached.extend(images.into_iter().take(room));
+                            if total > room {
+                                output.content.push_str(&format!(
+                                    "\n[{} image(s) not attached: at most {MAX_ATTACHED_IMAGES} per codemode block]",
+                                    total - room
+                                ));
+                            }
                             let used: usize = salvaged.iter().map(String::len).sum();
                             let room = MAX_SALVAGED_BYTES.saturating_sub(used);
                             if room > 0 {
