@@ -792,13 +792,36 @@ impl Agent {
                     call_outcome.output.is_error,
                     events,
                 )?;
+                let mut content = vec![Content::ToolResult {
+                    tool_call_id: call.id.clone(),
+                    content: call_outcome.output.content,
+                    is_error: call_outcome.output.is_error,
+                }];
+                // Images ride in the same tool message, after their result.
+                let images = if call_outcome.output.is_error {
+                    Vec::new()
+                } else {
+                    self.describe_tool_images(
+                        &call_outcome.output.summary,
+                        call_outcome.output.images,
+                        events,
+                        cancel,
+                    )
+                    .await
+                };
+                if !images.is_empty() {
+                    self.persist_event(
+                        SessionEvent::ToolImages {
+                            tool_call_id: call.id.clone(),
+                            images: images.iter().map(session::StoredImage::from).collect(),
+                        },
+                        events,
+                    )?;
+                    content.extend(images.into_iter().map(Content::Image));
+                }
                 self.history.push(Message {
                     role: Role::Tool,
-                    content: vec![Content::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        content: call_outcome.output.content,
-                        is_error: call_outcome.output.is_error,
-                    }],
+                    content,
                 });
             }
 
