@@ -160,6 +160,25 @@ mod tests {
     }
 
     #[test]
+    fn flattening_an_animation_is_noted() {
+        use image::codecs::gif::GifEncoder;
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for _ in 0..2 {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::new(3000, 8)))
+                    .unwrap();
+            }
+        }
+        let flattened = prepare(gif.clone()).unwrap().unwrap();
+        assert!(animation_note(&gif, &flattened).is_some());
+        let still = png(3000, 8);
+        let resized = prepare(still.clone()).unwrap().unwrap();
+        assert!(animation_note(&still, &resized).is_none());
+    }
+
+    #[test]
     fn non_images_are_not_images() {
         assert!(prepare(b"hello".to_vec()).unwrap().is_none());
         assert!(!is_image(b"hello"));

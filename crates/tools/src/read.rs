@@ -460,15 +460,27 @@ enum Selected {
 /// resizing are CPU-bound.
 async fn image_output(bytes: Vec<u8>, path: &str) -> ToolOutput {
     let summary = format!("read {path}");
-    match tokio::task::spawn_blocking(move || crate::image::prepare(bytes)).await {
-        Ok(Ok(Some(image))) => ToolOutput {
-            content: format!("Read image file {path} ({})", image.media_type),
+    let outcome = tokio::task::spawn_blocking(move || {
+        let prepared = crate::image::prepare(bytes.clone());
+        let note = match &prepared {
+            Ok(Some(image)) => crate::image::animation_note(&bytes, image),
+            _ => None,
+        };
+        (prepared, note)
+    })
+    .await;
+    match outcome {
+        Ok((Ok(Some(image)), note)) => ToolOutput {
+            content: match note {
+                Some(note) => format!("Read image file {path} ({}); {note}", image.media_type),
+                None => format!("Read image file {path} ({})", image.media_type),
+            },
             is_error: false,
             summary,
             images: vec![image],
         },
-        Ok(Ok(None)) => error(&summary, "unsupported image format"),
-        Ok(Err(message)) => error(&summary, &format!("cannot read {path}: {message}")),
+        Ok((Ok(None), _)) => error(&summary, "unsupported image format"),
+        Ok((Err(message), _)) => error(&summary, &format!("cannot read {path}: {message}")),
         Err(_) => error(&summary, "image processing failed"),
     }
 }
