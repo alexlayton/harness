@@ -4,18 +4,19 @@
 //! credential-specific proxy endpoint.  This module deliberately owns the
 //! routing/catalog/header policy instead of changing the existing providers.
 
-use crate::dialects::anthropic::AnthropicMessagesClient;
+use crate::dialects::anthropic::{AnthropicMessagesClient, ThinkingRequest};
 use crate::dialects::openai_chat::OpenAiChatClient;
 use crate::dialects::openai_responses::OpenAiResponsesClient;
 use crate::{
-    CompletionRequest, EventStream, LlmError, Message, ModelInfo, Provider, ReasoningPolicy, Role,
+    CompletionRequest, EventStream, LlmError, Message, ModelInfo, Provider, ReasoningEffort,
+    ReasoningPolicy, Role,
 };
 use auth::{
     COPILOT_EDITOR_PLUGIN_VERSION, COPILOT_EDITOR_VERSION, COPILOT_INTEGRATION_ID,
-    COPILOT_USER_AGENT, CopilotAuth,
+    COPILOT_USER_AGENT, CopilotAuth, CopilotModelThinking,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 pub const PROVIDER_NAME: &str = "github-copilot";
@@ -420,6 +421,147 @@ pub fn dialect_for_model(model: &str) -> Option<Dialect> {
     route_for_model(model).map(|route| route.dialect)
 }
 
+/// Opaque-state tag for signed Claude thinking blocks sent back to Copilot's
+/// Messages endpoint. Distinct from the subscription provider's tag: the
+/// two replay paths rewrite history differently.
+const ANTHROPIC_REPLAY_TAG: &str = "github-copilot-anthropic";
+
+/// Beta VS Code's Copilot Chat sends with budget (non-adaptive) thinking so
+/// Claude can think between tool calls.
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// Claude models on Copilot that take an explicit thinking budget rather
+/// than adaptive thinking, for credentials saved before `/models`
+/// capabilities were recorded.
+const BUDGET_THINKING_MODELS: &[&str] = &[
+    "claude-haiku-4.5",
+    "claude-opus-4.5",
+    "claude-sonnet-4",
+    "claude-sonnet-4.5",
+];
+
+/// Effort values Copilot's Messages endpoint accepts, lowest first.
+const COPILOT_EFFORTS: [&str; 3] = ["low", "medium", "high"];
+
+/// Thinking capabilities for a Messages-dialect model: what the account's
+/// `/models` reported, else the static table, else the cached models.dev
+/// catalogue. `None` means the model cannot be asked to think.
+fn thinking_capabilities(
+    model: &str,
+    reported: &BTreeMap<String, CopilotModelThinking>,
+) -> Option<CopilotModelThinking> {
+    if let Some(reported) = reported.get(model) {
+        return Some(reported.clone());
+    }
+    let budget = || CopilotModelThinking {
+        adaptive: false,
+        min_budget: Some(1_024),
+        max_budget: Some(32_000),
+        efforts: Vec::new(),
+    };
+    let adaptive = |efforts: Vec<String>| CopilotModelThinking {
+        adaptive: true,
+        min_budget: None,
+        max_budget: None,
+        efforts,
+    };
+    if let Some(entry) = model_metadata(model) {
+        if entry.dialect != Dialect::AnthropicMessages || !entry.reasoning_supported {
+            return None;
+        }
+        return Some(if BUDGET_THINKING_MODELS.contains(&model) {
+            budget()
+        } else {
+            adaptive(COPILOT_EFFORTS.map(str::to_owned).to_vec())
+        });
+    }
+    let remote = crate::catalog::remote_model(crate::catalog::GITHUB_COPILOT, model)?;
+    if remote.dialect.as_deref() != Some("anthropic") || !remote.reasoning {
+        return None;
+    }
+    if remote.budget_tokens {
+        Some(budget())
+    } else if !remote.efforts.is_empty() {
+        Some(adaptive(
+            remote
+                .efforts
+                .into_iter()
+                .filter(|effort| COPILOT_EFFORTS.contains(&effort.as_str()))
+                .collect(),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Translate the portable reasoning policy into a Messages thinking request,
+/// following VS Code's Copilot Chat: adaptive models get `adaptive` plus an
+/// effort the model lists, budget models a token budget clamped to the
+/// model's range and below `max_tokens`.
+///
+/// `auto` keeps each model's default: adaptive models think (as they do in
+/// Copilot Chat), budget models do not, matching the subscription provider.
+fn thinking_request(
+    policy: ReasoningPolicy,
+    capabilities: Option<&CopilotModelThinking>,
+    max_tokens: u32,
+) -> Result<Option<ThinkingRequest>, String> {
+    let effort = match policy {
+        ReasoningPolicy::Off => return Ok(None),
+        ReasoningPolicy::Auto => None,
+        ReasoningPolicy::Effort(effort) => Some(effort),
+    };
+    let Some(capabilities) = capabilities else {
+        return match effort {
+            None => Ok(None),
+            Some(_) => {
+                Err("does not support adjustable reasoning on Copilot; use `auto` or `off`".into())
+            }
+        };
+    };
+    if capabilities.adaptive {
+        return Ok(Some(ThinkingRequest::Adaptive {
+            effort: effort.and_then(|effort| nearest_effort(effort, &capabilities.efforts)),
+        }));
+    }
+    let Some(effort) = effort else {
+        return Ok(None);
+    };
+    let wanted: u32 = match effort {
+        ReasoningEffort::Minimal => 1_024,
+        ReasoningEffort::Low => 4_096,
+        ReasoningEffort::Medium => 10_240,
+        // VS Code's default `chat.anthropic.thinking.budgetTokens`.
+        ReasoningEffort::High => 16_000,
+        ReasoningEffort::Maximum => 32_000,
+    };
+    let min = capabilities.min_budget.unwrap_or(1_024);
+    let max = capabilities.max_budget.unwrap_or(32_000).max(min);
+    let budget = wanted.clamp(min, max).min(max_tokens.saturating_sub(1));
+    if budget < min {
+        return Err(format!(
+            "needs max_tokens above {min} to think; raise max_tokens or use `off`"
+        ));
+    }
+    Ok(Some(ThinkingRequest::Budget(budget)))
+}
+
+/// The listed effort closest to `effort` (preferring lower on a miss), or
+/// `None` when the model lists none so the server default applies.
+fn nearest_effort(effort: ReasoningEffort, listed: &[String]) -> Option<&'static str> {
+    let wanted = match effort {
+        ReasoningEffort::Minimal | ReasoningEffort::Low => 0,
+        ReasoningEffort::Medium => 1,
+        ReasoningEffort::High | ReasoningEffort::Maximum => 2,
+    };
+    let available = |index: &usize| listed.iter().any(|e| e == COPILOT_EFFORTS[*index]);
+    (0..=wanted)
+        .rev()
+        .find(available)
+        .or_else(|| (wanted + 1..COPILOT_EFFORTS.len()).find(available))
+        .map(|index| COPILOT_EFFORTS[index])
+}
+
 /// Merge a dynamic account allow-list with static routing metadata.  This
 /// pure helper is also useful to callers that already fetched `/models`.
 pub fn models_for_available_ids<I, S>(available_ids: I) -> Vec<ModelInfo>
@@ -610,7 +752,7 @@ impl GithubCopilotProvider {
             return Err(error);
         }
         let base_url = self.auth.base_url_for(&credential);
-        let headers = copilot_headers(&req.messages);
+        let mut headers = copilot_headers(&req.messages);
         let mut request = req.clone();
         if request.max_tokens.is_none() {
             request.max_tokens = Some(model.max_tokens);
@@ -624,13 +766,31 @@ impl GithubCopilotProvider {
             // (per the per-model `supported_endpoints` metadata), so the
             // Anthropic dialect client gets the base with the `/v1` prefix.
             Dialect::AnthropicMessages => {
-                AnthropicMessagesClient::with_bearer_only_headers(
+                let capabilities = thinking_capabilities(&req.model, &credential.model_thinking);
+                let thinking = thinking_request(
+                    request.reasoning,
+                    capabilities.as_ref(),
+                    request.max_tokens.unwrap_or(model.max_tokens),
+                )
+                .map_err(|reason| {
+                    LlmError::Parse(format!("GitHub Copilot model `{}` {reason}", req.model))
+                })?;
+                if matches!(thinking, Some(ThinkingRequest::Budget(_))) {
+                    insert_static_header(&mut headers, "anthropic-beta", INTERLEAVED_THINKING_BETA);
+                }
+                let mut client = AnthropicMessagesClient::with_bearer_only_headers(
                     format!("{base_url}/v1"),
                     access.clone(),
                     headers,
-                )
-                .stream(&request)
-                .await
+                );
+                // Replay only while thinking: with it off, the plain
+                // conversion (no thinking blocks) is what the API expects.
+                if thinking.is_some() {
+                    client = client
+                        .with_thinking(thinking)
+                        .with_signed_replay(ANTHROPIC_REPLAY_TAG);
+                }
+                client.stream(&request).await
             }
             Dialect::OpenAiChatCompletions => {
                 OpenAiChatClient::with_headers(base_url, access.clone(), headers)
@@ -668,8 +828,11 @@ impl Provider for GithubCopilotProvider {
                 req.model
             ))
         })?;
+        // Messages models validate effort against their thinking
+        // capabilities once the credential is known; Responses models take
+        // it natively.
         if matches!(req.reasoning, ReasoningPolicy::Effort(_))
-            && model.dialect != Dialect::OpenAiResponses
+            && model.dialect == Dialect::OpenAiChatCompletions
         {
             return Err(LlmError::Parse(format!(
                 "GitHub Copilot model `{}` does not expose portable reasoning effort on its {:?} endpoint; use `auto` or `off`",
@@ -717,6 +880,111 @@ mod tests {
     use super::*;
     use auth::{AuthStore, CopilotAuth};
     use tempfile::tempdir;
+
+    fn effort(level: ReasoningEffort) -> ReasoningPolicy {
+        ReasoningPolicy::Effort(level)
+    }
+
+    #[test]
+    fn claude_models_have_static_thinking_capabilities() {
+        let none = BTreeMap::new();
+        let opus = thinking_capabilities("claude-opus-4.7", &none).unwrap();
+        assert!(opus.adaptive);
+        assert_eq!(opus.efforts, ["low", "medium", "high"]);
+        let sonnet = thinking_capabilities("claude-sonnet-4.5", &none).unwrap();
+        assert!(!sonnet.adaptive);
+        assert_eq!(
+            (sonnet.min_budget, sonnet.max_budget),
+            (Some(1_024), Some(32_000))
+        );
+        // Non-Messages models never get a thinking request.
+        assert_eq!(thinking_capabilities("gpt-5.4", &none), None);
+        assert_eq!(thinking_capabilities("claude-fable-5", &none), None);
+    }
+
+    #[test]
+    fn reported_capabilities_override_the_static_table() {
+        let reported = BTreeMap::from([(
+            "claude-sonnet-4.5".to_owned(),
+            CopilotModelThinking {
+                adaptive: true,
+                efforts: vec!["high".into()],
+                ..Default::default()
+            },
+        )]);
+        assert!(
+            thinking_capabilities("claude-sonnet-4.5", &reported)
+                .unwrap()
+                .adaptive
+        );
+    }
+
+    #[test]
+    fn adaptive_models_map_policy_to_listed_effort() {
+        let caps = thinking_capabilities("claude-opus-4.7", &BTreeMap::new());
+        let request = |policy| thinking_request(policy, caps.as_ref(), 32_000).unwrap();
+        assert_eq!(request(ReasoningPolicy::Off), None);
+        assert_eq!(
+            request(ReasoningPolicy::Auto),
+            Some(ThinkingRequest::Adaptive { effort: None })
+        );
+        for (level, wire) in [
+            (ReasoningEffort::Minimal, "low"),
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Maximum, "high"),
+        ] {
+            assert_eq!(
+                request(effort(level)),
+                Some(ThinkingRequest::Adaptive { effort: Some(wire) })
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_effort_prefers_lower_then_higher() {
+        let listed = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            nearest_effort(ReasoningEffort::Medium, &listed(&["low", "high"])),
+            Some("low")
+        );
+        assert_eq!(
+            nearest_effort(ReasoningEffort::Low, &listed(&["high"])),
+            Some("high")
+        );
+        assert_eq!(nearest_effort(ReasoningEffort::High, &[]), None);
+    }
+
+    #[test]
+    fn budget_models_clamp_to_range_and_max_tokens() {
+        let caps = thinking_capabilities("claude-sonnet-4.5", &BTreeMap::new());
+        let request = |policy, max| thinking_request(policy, caps.as_ref(), max);
+        // Auto keeps the historical no-thinking default for budget models.
+        assert_eq!(request(ReasoningPolicy::Auto, 32_000), Ok(None));
+        assert_eq!(
+            request(effort(ReasoningEffort::Low), 32_000),
+            Ok(Some(ThinkingRequest::Budget(4_096)))
+        );
+        assert_eq!(
+            request(effort(ReasoningEffort::High), 32_000),
+            Ok(Some(ThinkingRequest::Budget(16_000)))
+        );
+        assert_eq!(
+            request(effort(ReasoningEffort::Maximum), 20_000),
+            Ok(Some(ThinkingRequest::Budget(19_999)))
+        );
+        assert!(request(effort(ReasoningEffort::Low), 1_024).is_err());
+    }
+
+    #[test]
+    fn models_without_thinking_reject_effort_but_allow_auto() {
+        assert_eq!(
+            thinking_request(ReasoningPolicy::Auto, None, 32_000),
+            Ok(None)
+        );
+        assert!(thinking_request(effort(ReasoningEffort::High), None, 32_000).is_err());
+    }
 
     #[test]
     fn every_representative_model_has_explicit_dialect() {
