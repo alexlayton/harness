@@ -113,6 +113,36 @@ pub struct CopilotCredential {
     pub enterprise_url: Option<String>,
     #[serde(rename = "availableModelIds", default)]
     pub available_model_ids: Vec<String>,
+    /// Extended-thinking capabilities per model id, from the same `/models`
+    /// response as `available_model_ids`. Absent in credentials saved before
+    /// the field existed, so the provider keeps a static fallback.
+    #[serde(
+        rename = "modelThinking",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_thinking: BTreeMap<String, CopilotModelThinking>,
+}
+
+/// Extended-thinking support Copilot reports for one model
+/// (`capabilities.supports` in `/models`). The request shape depends on it:
+/// adaptive models take `thinking: {type: "adaptive"}` plus an optional
+/// effort, older models an explicit token budget within these bounds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CopilotModelThinking {
+    /// `adaptive_thinking`: the model decides how much to think.
+    #[serde(default)]
+    pub adaptive: bool,
+    /// `min_thinking_budget`, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_budget: Option<u32>,
+    /// `max_thinking_budget`, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget: Option<u32>,
+    /// `reasoning_effort`: accepted `output_config.effort` values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 
 impl Default for CopilotCredential {
@@ -136,6 +166,7 @@ impl CopilotCredential {
             expires,
             enterprise_url,
             available_model_ids,
+            model_thinking: BTreeMap::new(),
         }
     }
 
@@ -343,6 +374,7 @@ impl fmt::Debug for RedactedCredential<'_> {
             .field("expires", &self.0.expires)
             .field("enterprise_url", &self.0.enterprise_url)
             .field("available_model_ids", &self.0.available_model_ids)
+            .field("model_thinking", &self.0.model_thinking)
             .finish()
     }
 }
