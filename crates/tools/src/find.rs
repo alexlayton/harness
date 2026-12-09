@@ -333,7 +333,9 @@ impl FileSearchIndex {
             // mid-file and `offset` resumes exactly.
             page_limit: limit,
             file_offset: offset,
-            max_matches_per_file: limit.min(MAX_GREP_MATCHES_PER_FILE),
+            // Fixed, not tied to `limit`: offsets advance by whole files, so a
+            // smaller per-file cap would make the rest of a file unreachable.
+            max_matches_per_file: MAX_GREP_MATCHES_PER_FILE,
             mode,
             before_context: context,
             after_context: context,
@@ -387,7 +389,9 @@ impl FileSearchIndex {
             // mid-file and `offset` resumes exactly.
             page_limit: limit,
             file_offset: offset,
-            max_matches_per_file: limit.min(MAX_GREP_MATCHES_PER_FILE),
+            // Fixed, not tied to `limit`: offsets advance by whole files, so a
+            // smaller per-file cap would make the rest of a file unreachable.
+            max_matches_per_file: MAX_GREP_MATCHES_PER_FILE,
             mode: GrepMode::PlainText,
             before_context: context,
             after_context: context,
@@ -1578,6 +1582,43 @@ mod tests {
         assert_eq!(raw.lines.len(), 2, "{:?}", raw.lines);
         assert!(raw.lines[0].starts_with("z_def.rs:1:"), "{:?}", raw.lines);
         assert!(raw.lines[1].starts_with("a_usage.rs:1:"), "{:?}", raw.lines);
+    }
+
+    #[tokio::test]
+    async fn small_page_does_not_shrink_the_per_file_cap() {
+        // Offsets advance by whole files, so if a page of 3 also capped each
+        // file at 3 matches, the other 5 here could never be reached.
+        let directory = tempdir().unwrap();
+        std::fs::write(directory.path().join("many.txt"), "needle\n".repeat(8)).unwrap();
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let grep = index
+            .grep(
+                "needle".into(),
+                None,
+                3,
+                0,
+                GrepMode::PlainText,
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let multi = index
+            .multi_grep(
+                vec!["needle".into()],
+                None,
+                3,
+                0,
+                0,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        for raw in [grep, multi] {
+            assert_eq!(raw.match_count, 8, "{:?}", raw.lines);
+            assert_eq!(raw.capped_files, 0);
+            assert_eq!(raw.next_offset, None);
+        }
     }
 
     #[tokio::test]
