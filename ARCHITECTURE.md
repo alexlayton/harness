@@ -136,8 +136,9 @@ prompt metadata, concurrency class, and executor. The system prompt and
 (`crates/tools/src/find.rs`), which parent and subagent registries share.
 The index builds lazily on first use. A background content index prefilters
 `grep`, and an LMDB frecency database (opt-in per `ToolConfig`, enabled by the
-host binaries under `$HARNESS_STATE_DIR/frecency`) lets files the agent
-touched rank higher in `find`; if it cannot be opened, ranking falls back to
+host binaries under `$HARNESS_STATE_DIR/frecency`) lets recently modified
+files rank higher in `find`. FFF's watcher records changes on disk (5-minute
+cooldown per file); reads are deliberately not recorded. If it cannot be opened, ranking falls back to
 paths alone. `find` drops fuzzy matches scoring below 70% of the best hit,
 judged on match quality without the activity boosts, and says how many it
 omitted. `grep` keeps at most 10 matches per file so one large

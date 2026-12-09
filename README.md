@@ -38,8 +38,8 @@ by default; set `rtk = true` in `config.toml` to enable it.
 The `find`, `grep`, and `multigrep` tools use the [fff-search crate][fff]. They
 share one lazy, watched workspace index. The `grep` tool uses fff-search's
 ripgrep-compatible engine directly, so the model can search files without
-building a shell pipeline. Results are ranked: `find` favours files you have
-recently worked on and drops weak fuzzy matches, and `grep` lists definitions
+building a shell pipeline. Results are ranked: `find` favours recently
+modified files and drops weak fuzzy matches, and `grep` lists definitions
 first and pages through large result sets. For source navigation, `outline` uses Tree-sitter to
 list declarations and their line ranges before the model reads a full file.
 

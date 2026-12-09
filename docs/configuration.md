@@ -219,7 +219,9 @@ time of the call, so use them straight away rather than after large file
 changes.
 
 **Frecency.** Harness keeps a small LMDB database of recently modified files
-and ranks them higher in `find`. It lives in `$HARNESS_STATE_DIR/frecency`, or
+and ranks them higher in `find`. A file is recorded when it changes on disk,
+whether the agent, your editor or another tool changed it, at most once every
+five minutes; reading a file does not record it. It lives in `$HARNESS_STATE_DIR/frecency`, or
 `~/.harness/frecency` when the state root is not overridden, and is shared by
 every Harness process and workspace. If it cannot be opened or created, Harness
 logs a warning and ranks by path alone. Delete the directory to reset it.

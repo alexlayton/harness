@@ -52,8 +52,11 @@ pub struct FindConfig {
     pub max_concurrent_searches: usize,
     pub default_limit: usize,
     pub max_limit: usize,
-    /// Directory for the persistent frecency (recent-activity) database that
-    /// boosts files the agent has touched. `None` disables it, which is what
+    /// Directory for the persistent frecency database that boosts recently
+    /// modified files. FFF's watcher records changes on disk in AI mode, with
+    /// a cooldown so bursts of edits count once; reads are not recorded,
+    /// since agents read far more files than they work on, and boosting every
+    /// file looked at would drown out the ones changed. `None` disables it, which is what
     /// tests and embedders that must not write to disk want. The database is
     /// safe to share between workspaces, processes, and subagents: FFF pools
     /// one LMDB environment per path within a process and LMDB arbitrates

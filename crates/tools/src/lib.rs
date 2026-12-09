@@ -221,7 +221,7 @@ impl ToolConfig {
         }
     }
 
-    /// Persist file-activity ranking for `find`/`grep` in `dir` (see
+    /// Persist recently-modified-file ranking for `find` in `dir` (see
     /// [`default_frecency_dir`]).
     pub fn with_frecency_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.frecency_dir = dir;
