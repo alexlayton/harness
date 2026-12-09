@@ -25,6 +25,8 @@ pub const MAX_GREP_LIMIT: usize = 500;
 /// grep call at a generous budget and return partial results with a notice.
 const GREP_TIME_BUDGET_MS: u64 = 10_000;
 const MAX_SEARCH_CANDIDATES: usize = 20_000;
+/// Smallest candidate window for an unscoped `find`; see `search_sync`.
+const MIN_FIND_WINDOW: usize = 200;
 const MAX_OUTPUT_LINES: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_TRUNCATION_NOTICE_BYTES: usize = 512;
@@ -573,65 +575,103 @@ fn search_sync(
         parsed.constraints.push(Constraint::Glob(glob));
     }
 
-    let pagination_limit = if scope.is_some() {
+    // Fuzzy matching accepts any subsequence, so strong hits are followed by
+    // a long tail of incidental ones (`codemode` matching `openai_codex`).
+    // FFF orders candidates by its boosted total, so boosted weak matches can
+    // fill a window while stronger, untouched ones sit just beyond it. Start
+    // with a few pages' worth and widen only when the cutoff leaves the page
+    // short and FFF has more: a full-size window on every call measured ~8x
+    // slower on a 52k-file tree (20-40 ms against 3-5 ms). Scoped searches
+    // start wide because the scope check below can drop candidates too.
+    let mut window = if scope.is_some() {
         MAX_SEARCH_CANDIDATES
     } else {
         requested_limit
+            .saturating_mul(4)
+            .clamp(MIN_FIND_WINDOW, MAX_SEARCH_CANDIDATES)
     };
-    let result = picker.fuzzy_search_mixed(
-        &parsed,
-        None,
-        FuzzySearchOptions {
-            pagination: PaginationArgs {
-                offset: 0,
-                limit: pagination_limit,
-            },
-            ..FuzzySearchOptions::default()
-        },
-    );
-    if cancel.is_cancelled() {
-        return Err("cancelled".into());
-    }
-
     let scope_prefix = scope.map(|scope| format!("{scope}/"));
-    // Fuzzy matching accepts any subsequence, so strong hits are followed by
-    // a long tail of incidental ones (`codemode` matching `openai_codex`).
-    // Results arrive sorted by FFF's total, which includes activity boosts,
-    // so the cutoff needs every candidate's fuzzy-only relevance first.
-    let mut candidates = Vec::with_capacity(result.items.len());
-    for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
+    loop {
+        let result = picker.fuzzy_search_mixed(
+            &parsed,
+            None,
+            FuzzySearchOptions {
+                pagination: PaginationArgs {
+                    offset: 0,
+                    limit: window,
+                },
+                ..FuzzySearchOptions::default()
+            },
+        );
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
-        let (path, is_directory) = match item {
-            MixedItemRef::File(file) => (file.relative_path(picker), false),
-            MixedItemRef::Dir(directory) => (directory.relative_path(picker), true),
-        };
-        let path = path.slash_separators();
-        if let Some(prefix) = scope_prefix.as_deref()
-            && path != scope.unwrap_or_default()
-            && !path.starts_with(prefix)
+        let unseen = result.total_matched.saturating_sub(result.items.len());
+
+        // Paths are only rendered for scope checks and for the results kept,
+        // not for every candidate in the window.
+        let mut candidates = Vec::with_capacity(result.items.len());
+        for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if let Some(prefix) = scope_prefix.as_deref() {
+                let path = item_path(&item, picker);
+                if path.trim_end_matches('/') != scope.unwrap_or_default()
+                    && !path.starts_with(prefix)
+                {
+                    continue;
+                }
+            }
+            candidates.push((item, fuzzy_relevance(score)));
+        }
+        let selected = select_relevant(candidates, requested_limit, unseen);
+        if selected.weaker_omitted > 0
+            && selected.items.len() < requested_limit
+            && unseen > 0
+            && window < MAX_SEARCH_CANDIDATES
         {
+            window = window.saturating_mul(8).min(MAX_SEARCH_CANDIDATES);
             continue;
         }
-        let path = if is_directory && !path.ends_with('/') {
-            format!("{path}/")
-        } else {
-            path
-        };
-        candidates.push((path, fuzzy_relevance(score)));
+        return Ok(SearchOutput {
+            paths: selected
+                .items
+                .iter()
+                .map(|item| item_path(item, picker))
+                .collect(),
+            total_matched: selected.total_matched,
+            weaker_omitted: selected.weaker_omitted,
+        });
     }
-    Ok(select_relevant(
-        candidates,
-        requested_limit,
-        result.total_matched,
-    ))
+}
+
+/// Workspace-relative, slash-separated path; directories end in `/`.
+fn item_path(item: &MixedItemRef<'_>, picker: &FilePicker) -> String {
+    let (path, is_directory) = match item {
+        MixedItemRef::File(file) => (file.relative_path(picker), false),
+        MixedItemRef::Dir(directory) => (directory.relative_path(picker), true),
+    };
+    let path = path.slash_separators();
+    if is_directory && !path.ends_with('/') {
+        format!("{path}/")
+    } else {
+        path
+    }
+}
+
+/// Candidates kept by [`select_relevant`], with counts for the footer.
+struct Relevant<T> {
+    items: Vec<T>,
+    total_matched: usize,
+    weaker_omitted: usize,
 }
 
 /// Keep candidates whose fuzzy relevance clears [`weak_match_floor`] of the
-/// best one, in FFF's order, up to `limit`. `fff_total` is FFF's match count,
-/// which includes candidates beyond the fetched page.
-fn select_relevant(candidates: Vec<(String, i32)>, limit: usize, fff_total: usize) -> SearchOutput {
+/// best one, in FFF's order, up to `limit`. `unseen` counts FFF matches
+/// beyond the fetched window; their relevance is unknown, so they count as
+/// possible results (a truncation) rather than as weak ones.
+fn select_relevant<T>(candidates: Vec<(T, i32)>, limit: usize, unseen: usize) -> Relevant<T> {
     let floor = candidates
         .iter()
         .map(|(_, relevance)| *relevance)
@@ -641,27 +681,22 @@ fn select_relevant(candidates: Vec<(String, i32)>, limit: usize, fff_total: usiz
         .iter()
         .filter(|(_, relevance)| *relevance >= floor)
         .count();
-    let cutoff_hit = strong < candidates.len();
+    let weak = candidates.len() - strong;
     // Activity order is kept among the strong matches: the boosts may reorder
     // relevant files, they just must not decide which ones are relevant.
-    let paths: Vec<String> = candidates
+    let items: Vec<T> = candidates
         .into_iter()
         .filter(|(_, relevance)| *relevance >= floor)
-        .map(|(path, _)| path)
+        .map(|(item, _)| item)
         .take(limit)
         .collect();
 
-    // A cutoff supersedes FFF's count: the weak tail is not part of the
-    // result, so only strong matches beyond the limit count as truncation.
-    let (total_matched, weaker_omitted) = if cutoff_hit {
-        (strong, fff_total.saturating_sub(strong))
-    } else {
-        (fff_total, 0)
-    };
-    SearchOutput {
-        paths,
-        total_matched,
-        weaker_omitted,
+    // The weak tail is not part of the result, so it never counts as
+    // truncation; strong and unseen matches beyond the limit do.
+    Relevant {
+        items,
+        total_matched: strong.saturating_add(unseen),
+        weaker_omitted: weak,
     }
 }
 
@@ -1476,16 +1511,32 @@ mod tests {
         .into_iter()
         .map(|(path, score)| (path.to_owned(), fuzzy_relevance(score)))
         .collect();
-        let result = select_relevant(candidates, 100, 3);
-        assert_eq!(result.paths, ["registry.rs", "registry_tests.rs"]);
+        let result = select_relevant(candidates, 100, 0);
+        assert_eq!(result.items, ["registry.rs", "registry_tests.rs"]);
         assert_eq!(result.total_matched, 2);
         assert_eq!(result.weaker_omitted, 1);
 
         // Constraint-only queries rank purely by activity, so nothing is cut.
         let frecency_only = vec![("a.rs".to_owned(), 0), ("b.rs".to_owned(), 0)];
-        let result = select_relevant(frecency_only, 1, 2);
-        assert_eq!(result.paths, ["a.rs"]);
+        let result = select_relevant(frecency_only, 1, 0);
+        assert_eq!(result.items, ["a.rs"]);
         assert_eq!((result.total_matched, result.weaker_omitted), (2, 0));
+
+        // Boosted weak matches ahead of every strong one in FFF's order must
+        // not crowd it out: the page refills from further down the window.
+        let crowded: Vec<(String, i32)> = [50, 50, 50, 50, 100, 95]
+            .into_iter()
+            .enumerate()
+            .map(|(index, relevance)| (format!("f{index}"), relevance))
+            .collect();
+        let result = select_relevant(crowded.clone(), 3, 0);
+        assert_eq!(result.items, ["f4", "f5"]);
+        assert_eq!((result.total_matched, result.weaker_omitted), (2, 4));
+
+        // Matches past the fetched window are unknown, not weak: they are
+        // reported as possible further results, never as omitted weak ones.
+        let result = select_relevant(crowded, 3, 10);
+        assert_eq!((result.total_matched, result.weaker_omitted), (12, 4));
     }
 
     #[test]
