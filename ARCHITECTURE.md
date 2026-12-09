@@ -132,7 +132,17 @@ prompt metadata, concurrency class, and executor. The system prompt and
 `CompletionRequest.tools` are generated from the same immutable
 `ToolRegistry` snapshot; never maintain a second hand-written tool list.
 
-`find`, `grep`, and `multigrep` use a shared indexed search. `outline` uses
+`find`, `grep`, and `multigrep` use one shared, watched FFF index per workspace
+(`crates/tools/src/find.rs`), which parent and subagent registries share.
+The index builds lazily on first use. A background content index prefilters
+`grep`, and an LMDB frecency database (opt-in per `ToolConfig`, enabled by the
+host binaries under `$HARNESS_STATE_DIR/frecency`) lets files the agent
+touched rank higher in `find`; if it cannot be opened, ranking falls back to
+paths alone. `find` drops fuzzy matches scoring below 70% of the best hit and
+says how many it omitted. `grep` keeps at most 10 matches per file so one large
+file cannot hide the rest, lists files with a definition-looking match first,
+and treats `limit` as a page size: FFF finishes the file that fills the page, and
+the footer's `offset=N` resumes exactly after it. `outline` uses
 Tree-sitter to locate declarations and line ranges in supported workspace
 source files. `python` runs fresh Monty snippets for calculations without
 filesystem access or host callbacks; it runs in-process and is not
@@ -141,9 +151,10 @@ bash for commands, builds, and tests.
 
 Opt-in `[codemode]` exposes selected parent tools as functions in one generated
 `codemode` catalogue from that same registry. Built-in tools (`read`, `grep`, …)
-stay directly callable as well; MCP tools are folded away from native
-definitions and reachable only through codemode. Monty calls functions through a `tools`
-dictionary; calls are synchronous and sequential, with fresh state per snippet.
+stay directly callable as well, so a single lookup needs no snippet; MCP tools
+are folded away from native definitions and reachable only through codemode,
+which keeps their schemas out of every request. Monty calls functions through a
+`tools` dictionary; calls are synchronous and sequential, with fresh state per snippet.
 Shell, calculation-only Python, subagents, and recursive code calls are excluded
 from nested execution. When codemode is enabled, standalone `python` is also
 hidden from native definitions and prompt guidance; `codemode` handles pure
