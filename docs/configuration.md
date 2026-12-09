@@ -202,7 +202,9 @@ first use; a content index then speeds up `grep` on large trees.
 `status:untracked` or `status:staged` (git state), and a trailing `/` for
 directories only, for example `parser *.rs !test`. Results are ranked best
 first, and fuzzy matches scoring below 70% of the best hit are dropped; the
-footer reports how many were omitted. Use the `path` argument to scope a search
+footer reports how many were omitted. Recent activity can reorder results but
+does not count toward that cutoff, so an untouched file that matches as well
+as a recently edited one is still shown. Use the `path` argument to scope a search
 to a directory.
 
 `grep` and `multigrep` show at most 10 matches per file, so a few large files

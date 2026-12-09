@@ -138,8 +138,9 @@ The index builds lazily on first use. A background content index prefilters
 `grep`, and an LMDB frecency database (opt-in per `ToolConfig`, enabled by the
 host binaries under `$HARNESS_STATE_DIR/frecency`) lets files the agent
 touched rank higher in `find`; if it cannot be opened, ranking falls back to
-paths alone. `find` drops fuzzy matches scoring below 70% of the best hit and
-says how many it omitted. `grep` keeps at most 10 matches per file so one large
+paths alone. `find` drops fuzzy matches scoring below 70% of the best hit,
+judged on match quality without the activity boosts, and says how many it
+omitted. `grep` keeps at most 10 matches per file so one large
 file cannot hide the rest, lists files with a definition-looking match first,
 and treats `limit` as a page size: FFF finishes the file that fills the page, and
 the footer's `offset=N` resumes exactly after it. `outline` uses

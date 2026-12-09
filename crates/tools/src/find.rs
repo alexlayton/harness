@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use fff_search::{
     Constraint, FFFMode, FilePicker, FilePickerOptions, FrecencyTracker, FuzzySearchOptions,
     GrepMode, GrepResult, GrepSearchOptions, MixedItemRef, MixedSearchConfig, PaginationArgs,
-    QueryParser, SharedFilePicker, SharedFrecency, parse_grep_query,
+    QueryParser, Score, SharedFilePicker, SharedFrecency, parse_grep_query,
 };
 use llm::ToolDefinition;
 use llm::util::truncate_utf8_prefix;
@@ -28,10 +28,10 @@ const MAX_SEARCH_CANDIDATES: usize = 20_000;
 const MAX_OUTPUT_LINES: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_TRUNCATION_NOTICE_BYTES: usize = 512;
-/// Bound each copied match/context excerpt while preserving its location.
 /// Matches kept per file. FFF's own default (200) lets a handful of large
 /// files consume the whole match budget, hiding every other matching file.
 const MAX_GREP_MATCHES_PER_FILE: usize = 10;
+/// Bound each copied match/context excerpt while preserving its location.
 const MAX_GREP_CONTENT_BYTES: usize = 4 * 1024;
 const MAX_GREP_RENDER_LINE_BYTES: usize = 8 * 1024;
 const GREP_LINE_TRUNCATION: &str = " … [line truncated]";
@@ -590,9 +590,11 @@ fn search_sync(
     }
 
     let scope_prefix = scope.map(|scope| format!("{scope}/"));
-    let mut paths = Vec::with_capacity(result.items.len().min(requested_limit));
-    let mut best_score: Option<i32> = None;
-    let mut cutoff_hit = false;
+    // Fuzzy matching accepts any subsequence, so strong hits are followed by
+    // a long tail of incidental ones (`codemode` matching `openai_codex`).
+    // Results arrive sorted by FFF's total, which includes activity boosts,
+    // so the cutoff needs every candidate's fuzzy-only relevance first.
+    let mut candidates = Vec::with_capacity(result.items.len());
     for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -608,44 +610,72 @@ fn search_sync(
         {
             continue;
         }
-        // Fuzzy matching accepts any subsequence, so a strong hit is followed
-        // by a long tail of incidental ones (`codemode` matching
-        // `openai_codex`). Results arrive best-first; stop at a clear drop.
-        let best = *best_score.get_or_insert(score.total);
-        if score.total < weak_match_floor(best) {
-            cutoff_hit = true;
-            break;
-        }
         let path = if is_directory && !path.ends_with('/') {
             format!("{path}/")
         } else {
             path
         };
-        paths.push(path);
-        if paths.len() >= requested_limit {
-            break;
-        }
+        candidates.push((path, fuzzy_relevance(score)));
     }
+    Ok(select_relevant(
+        candidates,
+        requested_limit,
+        result.total_matched,
+    ))
+}
 
-    // A cutoff supersedes the limit: everything after it is weaker still, so
-    // the list is complete as far as relevance goes and must not be reported
-    // as truncated.
+/// Keep candidates whose fuzzy relevance clears [`weak_match_floor`] of the
+/// best one, in FFF's order, up to `limit`. `fff_total` is FFF's match count,
+/// which includes candidates beyond the fetched page.
+fn select_relevant(candidates: Vec<(String, i32)>, limit: usize, fff_total: usize) -> SearchOutput {
+    let floor = candidates
+        .iter()
+        .map(|(_, relevance)| *relevance)
+        .max()
+        .map_or(i32::MIN, weak_match_floor);
+    let strong = candidates
+        .iter()
+        .filter(|(_, relevance)| *relevance >= floor)
+        .count();
+    let cutoff_hit = strong < candidates.len();
+    // Activity order is kept among the strong matches: the boosts may reorder
+    // relevant files, they just must not decide which ones are relevant.
+    let paths: Vec<String> = candidates
+        .into_iter()
+        .filter(|(_, relevance)| *relevance >= floor)
+        .map(|(path, _)| path)
+        .take(limit)
+        .collect();
+
+    // A cutoff supersedes FFF's count: the weak tail is not part of the
+    // result, so only strong matches beyond the limit count as truncation.
     let (total_matched, weaker_omitted) = if cutoff_hit {
-        (
-            paths.len(),
-            result.total_matched.saturating_sub(paths.len()),
-        )
+        (strong, fff_total.saturating_sub(strong))
     } else {
-        (result.total_matched, 0)
+        (fff_total, 0)
     };
-    Ok(SearchOutput {
+    SearchOutput {
         paths,
         total_matched,
         weaker_omitted,
-    })
+    }
 }
 
-/// Lowest score worth showing given the best one. Measured on this repository:
+/// FFF's score without its activity boosts (frecency, git status and git
+/// recency). Those reflect what was touched recently, not how well the path
+/// matches the query, so they must not move the weak-match cutoff: a boosted
+/// file would otherwise raise the floor above equally good, untouched files.
+/// Pure-frecency results (a query of only constraints) have no fuzzy part and
+/// score zero here, which disables the cutoff.
+fn fuzzy_relevance(score: &Score) -> i32 {
+    score
+        .total
+        .saturating_sub(score.frecency_boost)
+        .saturating_sub(score.git_status_boost)
+        .saturating_sub(score.git_recency_boost)
+}
+
+/// Lowest relevance worth showing given the best one. Measured on this repository:
 /// strong hits for `codemode` scored 101-116 against 68 and below for the
 /// incidental ones, and `registry` scored 117 against 57. Scores are on FFF's
 /// own scale, so the threshold is relative to the best hit.
@@ -713,7 +743,8 @@ pub(crate) struct GrepRawOutput {
     next_offset: Option<usize>,
     /// Files that reached the per-file match cap, so more matches may exist.
     capped_files: usize,
-    /// The hard match limit cut the results.
+    /// The page filled at the limit and more files remain from
+    /// `next_offset` (always set when this is).
     has_more: bool,
     /// The search stopped before every file was searched (FFF's time
     /// budget), so a missing match does not mean the pattern is absent.
@@ -1049,12 +1080,7 @@ fn format_results(
 /// Render grep matches ripgrep-style: `path:line:content` for matches and
 /// `path-line-content` for context lines, with a trailing notice when results
 /// were truncated or the query silently degraded.
-pub(crate) fn format_grep_output(
-    raw: GrepRawOutput,
-    pattern: &str,
-    _requested_limit: usize,
-    max_limit: usize,
-) -> String {
+pub(crate) fn format_grep_output(raw: GrepRawOutput, pattern: &str) -> String {
     if raw.lines.is_empty() {
         let fallback = if raw.literal_fallback {
             " (query constraints were ignored; searched the full pattern as literal text)"
@@ -1105,11 +1131,6 @@ pub(crate) fn format_grep_output(
     {
         notices.push(format!(
             "limit reached: {} matches in {} file(s); more files remain, call again with offset={offset} to continue (same pattern and path), or narrow the pattern",
-            raw.match_count, raw.file_count,
-        ));
-    } else if raw.has_more {
-        notices.push(format!(
-            "hard match limit reached: {} matches in {} file(s), {rendered} source lines rendered; increase limit (maximum {max_limit}) or narrow the pattern",
             raw.match_count, raw.file_count,
         ));
     } else if byte_truncated {
@@ -1424,6 +1445,46 @@ mod tests {
     }
 
     #[test]
+    fn activity_boosts_do_not_move_the_weak_match_cutoff() {
+        // An edited file ranks first on total, but its activity boost must not
+        // raise the floor: an untouched file with a near-equal fuzzy score
+        // stays, and only the genuinely weak tail is cut.
+        let hot = Score {
+            total: 168,
+            frecency_boost: 39,
+            git_status_boost: 17,
+            ..Score::default()
+        };
+        let cold = Score {
+            total: 110,
+            ..Score::default()
+        };
+        let weak = Score {
+            total: 57,
+            ..Score::default()
+        };
+        assert_eq!(fuzzy_relevance(&hot), 112);
+        let candidates = [
+            ("registry.rs", &hot),
+            ("registry_tests.rs", &cold),
+            ("retry.rs", &weak),
+        ]
+        .into_iter()
+        .map(|(path, score)| (path.to_owned(), fuzzy_relevance(score)))
+        .collect();
+        let result = select_relevant(candidates, 100, 3);
+        assert_eq!(result.paths, ["registry.rs", "registry_tests.rs"]);
+        assert_eq!(result.total_matched, 2);
+        assert_eq!(result.weaker_omitted, 1);
+
+        // Constraint-only queries rank purely by activity, so nothing is cut.
+        let frecency_only = vec![("a.rs".to_owned(), 0), ("b.rs".to_owned(), 0)];
+        let result = select_relevant(frecency_only, 1, 2);
+        assert_eq!(result.paths, ["a.rs"]);
+        assert_eq!((result.total_matched, result.weaker_omitted), (2, 0));
+    }
+
+    #[test]
     fn weak_match_floor_never_exceeds_the_best_score() {
         assert_eq!(weak_match_floor(100), 70);
         for best in [i32::MIN, -50, -1, 0, 1, 7, i32::MAX] {
@@ -1470,7 +1531,7 @@ mod tests {
             pages += 1;
             seen.extend(raw.lines.iter().cloned());
             let next = raw.next_offset;
-            let output = format_grep_output(raw, "needle", 10, 500);
+            let output = format_grep_output(raw, "needle");
             match next {
                 Some(next) => {
                     assert!(output.contains(&format!("offset={next}")), "{output}");
@@ -1540,7 +1601,7 @@ mod tests {
         assert_eq!(raw.file_count, 2, "{:?}", raw.lines);
         assert_eq!(raw.match_count, MAX_GREP_MATCHES_PER_FILE + 1);
         assert_eq!(raw.capped_files, 1);
-        let output = format_grep_output(raw, "needle", 50, 500);
+        let output = format_grep_output(raw, "needle");
         assert!(output.contains("small.txt:1:needle"), "{output}");
         assert!(output.contains("show only their first"), "{output}");
     }
@@ -1590,7 +1651,7 @@ mod tests {
             regex_fallback_error: None,
             literal_fallback: false,
         };
-        let output = format_grep_output(raw, "match", 50, 500);
+        let output = format_grep_output(raw, "match");
         assert!(output.starts_with("src/long.rs:42:match"), "{output}");
         assert!(output.contains(GREP_LINE_TRUNCATION));
         assert!(!output.contains("output size limit reached"));
@@ -1608,13 +1669,13 @@ mod tests {
             rendered_line_count: 600,
             has_more: true,
             incomplete: false,
-            next_offset: None,
+            next_offset: Some(600),
             capped_files: 0,
             regex_fallback_error: None,
             literal_fallback: false,
         };
-        let output = format_grep_output(raw, "line", 100, 500);
-        assert!(output.contains("increase limit"));
+        let output = format_grep_output(raw, "line");
+        assert!(output.contains("offset=600"), "{output}");
         assert!(output.len() <= MAX_OUTPUT_BYTES);
 
         let no_matches = format_grep_output(
@@ -1631,8 +1692,6 @@ mod tests {
                 literal_fallback: false,
             },
             "zzz",
-            50,
-            500,
         );
         assert!(no_matches.contains("No matches"));
 
@@ -1651,8 +1710,6 @@ mod tests {
                 literal_fallback: false,
             },
             "zzz",
-            50,
-            500,
         );
         assert!(budget.contains("time budget"), "{budget}");
 
@@ -1670,8 +1727,6 @@ mod tests {
                 literal_fallback: false,
             },
             "(unclosed",
-            50,
-            500,
         );
         assert_eq!(fallback, "a.rs:1:x");
     }

@@ -139,7 +139,7 @@ impl Tool for MultiGrepTool {
             .await
         {
             Ok(raw) => ToolOutput {
-                content: format_grep_output(raw, "the requested literals", limit, MAX_GREP_LIMIT),
+                content: format_grep_output(raw, "the requested literals"),
                 is_error: false,
                 summary,
                 images: Vec::new(),

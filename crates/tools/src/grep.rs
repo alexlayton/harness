@@ -154,7 +154,7 @@ impl Tool for GrepTool {
                 if let Some(message) = raw.regex_fallback_error.as_deref() {
                     return error(&summary, &format!("invalid regex: {message}"));
                 }
-                let content = format_grep_output(raw, &pattern, limit, MAX_GREP_LIMIT);
+                let content = format_grep_output(raw, &pattern);
                 ToolOutput {
                     content,
                     is_error: false,
