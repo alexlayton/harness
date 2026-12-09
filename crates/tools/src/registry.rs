@@ -700,6 +700,60 @@ mod tests {
         registry.definitions().into_iter().map(|d| d.name).collect()
     }
 
+    #[tokio::test]
+    async fn codemode_keeps_built_ins_direct_and_mcp_tools_codemode_only() {
+        let mut registry = ToolRegistry::new(vec![
+            Box::new(TestTool { name: "read" }),
+            Box::new(RemoteTool("mcp__srv__a")),
+        ]);
+        registry.enable_codemode(&[]).unwrap();
+        // The built-in stays a native tool next to codemode; the MCP tool is
+        // folded away so its schema does not return to every request.
+        assert_eq!(names(&registry), ["read", "codemode"]);
+        let snapshot = registry.snapshot();
+        assert!(
+            snapshot
+                .prompt_context
+                .snippets
+                .iter()
+                .any(|entry| entry.name == "read")
+        );
+        assert!(
+            !snapshot
+                .prompt_context
+                .snippets
+                .iter()
+                .any(|entry| entry.name == "mcp__srv__a")
+        );
+
+        let direct = registry
+            .execute("read", json!({}), CancellationToken::new())
+            .await;
+        assert!(!direct.is_error, "{}", direct.content);
+        let remote = registry
+            .execute("mcp__srv__a", json!({}), CancellationToken::new())
+            .await;
+        assert!(remote.is_error);
+        assert!(
+            remote.content.contains("codemode only"),
+            "{}",
+            remote.content
+        );
+
+        // Both remain callable as codemode functions.
+        let output = registry
+            .execute(
+                "codemode",
+                json!({
+                    "code": "[tools['read'](), tools['mcp__srv__a']()]",
+                    "description": "Call both"
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.content);
+    }
+
     #[test]
     fn remove_mcp_tools_keeps_built_ins_and_clears_server_records() {
         let mut registry = ToolRegistry::new(vec![
