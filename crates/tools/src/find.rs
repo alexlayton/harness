@@ -303,6 +303,8 @@ impl FileSearchIndex {
     /// Search file contents for a pattern across the same watched index used
     /// by [`Self::search`]. Admission (shutdown/scope/cancel/semaphore) is
     /// the shared [`Self::run_search`]; only the grep job differs.
+    // Each argument is a distinct, independently optional search parameter.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn grep(
         &self,
         pattern: String,
@@ -310,6 +312,7 @@ impl FileSearchIndex {
         limit: usize,
         context: usize,
         mode: GrepMode,
+        offset: usize,
         cancel: CancellationToken,
     ) -> Result<GrepRawOutput, String> {
         if pattern.trim().is_empty() {
@@ -319,8 +322,12 @@ impl FileSearchIndex {
             // Ask FFF for one sentinel match beyond the public hard cap. Its
             // page limit is soft (it finishes the current file), so Harness
             // still applies the aggregate limit while collecting below.
-            page_limit: limit.saturating_add(1),
-            max_matches_per_file: limit.saturating_add(1).min(MAX_GREP_MATCHES_PER_FILE),
+            // The limit is a page size: FFF finishes the file that fills the
+            // page and reports where the next page starts, so nothing is cut
+            // mid-file and `offset` resumes exactly.
+            page_limit: limit,
+            file_offset: offset,
+            max_matches_per_file: limit.min(MAX_GREP_MATCHES_PER_FILE),
             mode,
             before_context: context,
             after_context: context,
@@ -365,11 +372,16 @@ impl FileSearchIndex {
         scope: Option<String>,
         limit: usize,
         context: usize,
+        offset: usize,
         cancel: CancellationToken,
     ) -> Result<GrepRawOutput, String> {
         let options = GrepSearchOptions {
-            page_limit: limit.saturating_add(1),
-            max_matches_per_file: limit.saturating_add(1).min(MAX_GREP_MATCHES_PER_FILE),
+            // The limit is a page size: FFF finishes the file that fills the
+            // page and reports where the next page starts, so nothing is cut
+            // mid-file and `offset` resumes exactly.
+            page_limit: limit,
+            file_offset: offset,
+            max_matches_per_file: limit.min(MAX_GREP_MATCHES_PER_FILE),
             mode: GrepMode::PlainText,
             before_context: context,
             after_context: context,
@@ -685,6 +697,8 @@ pub(crate) struct GrepRawOutput {
     match_count: usize,
     file_count: usize,
     rendered_line_count: usize,
+    /// File offset at which the next page starts, when more files remain.
+    next_offset: Option<usize>,
     /// Files that reached the per-file match cap, so more matches may exist.
     capped_files: usize,
     /// The hard match limit cut the results.
@@ -701,7 +715,7 @@ fn grep_sync(
     pattern: &str,
     scope: Option<&SearchScope>,
     options: &GrepSearchOptions,
-    hard_limit: usize,
+    page_limit: usize,
     scan_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<GrepRawOutput, String> {
@@ -723,7 +737,7 @@ fn grep_sync(
         return Err("cancelled".into());
     }
     let result = picker.grep(&parsed, options);
-    collect_grep_result(result, picker, scope, hard_limit, cancel)
+    collect_grep_result(result, picker, scope, page_limit, cancel)
 }
 
 fn multi_grep_sync(
@@ -731,7 +745,7 @@ fn multi_grep_sync(
     patterns: &[String],
     scope: Option<&SearchScope>,
     options: &GrepSearchOptions,
-    hard_limit: usize,
+    page_limit: usize,
     scan_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<GrepRawOutput, String> {
@@ -749,14 +763,14 @@ fn multi_grep_sync(
         .unwrap_or_default();
     let pattern_refs = patterns.iter().map(String::as_str).collect::<Vec<_>>();
     let result = picker.multi_grep(&pattern_refs, &constraints, options);
-    collect_grep_result(result, picker, scope, hard_limit, cancel)
+    collect_grep_result(result, picker, scope, page_limit, cancel)
 }
 
 fn collect_grep_result(
     result: GrepResult<'_>,
     picker: &FilePicker,
     scope: Option<&SearchScope>,
-    hard_limit: usize,
+    page_limit: usize,
     cancel: &CancellationToken,
 ) -> Result<GrepRawOutput, String> {
     let mut source_lines: BTreeMap<(String, u64), (String, bool)> = BTreeMap::new();
@@ -764,7 +778,6 @@ fn collect_grep_result(
     let mut definition_files = BTreeSet::new();
     let mut per_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut match_count = 0usize;
-    let mut hard_truncated = false;
     for m in &result.matches {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
@@ -774,10 +787,6 @@ fn collect_grep_result(
             .slash_separators();
         if scope.is_some_and(|scope| !scope.contains(&path)) {
             continue;
-        }
-        if match_count >= hard_limit {
-            hard_truncated = true;
-            break;
         }
         match_count += 1;
         *per_file.entry(path.clone()).or_default() += 1;
@@ -807,6 +816,7 @@ fn collect_grep_result(
         }
     }
 
+    let next_offset = (result.next_file_offset > 0).then_some(result.next_file_offset);
     let mut ordered = source_lines
         .into_iter()
         .map(|((path, line_number), (content, is_match))| {
@@ -832,8 +842,11 @@ fn collect_grep_result(
             .values()
             .filter(|count| **count >= MAX_GREP_MATCHES_PER_FILE)
             .count(),
-        has_more: hard_truncated,
-        incomplete: !hard_truncated && result.next_file_offset > 0,
+        // More files remain: the page filled when it reached the limit,
+        // otherwise FFF's time budget ran out first.
+        has_more: next_offset.is_some() && match_count >= page_limit,
+        incomplete: next_offset.is_some() && match_count < page_limit,
+        next_offset,
         regex_fallback_error: result.regex_fallback_error.clone(),
         literal_fallback: result.literal_fallback,
     })
@@ -1039,9 +1052,12 @@ pub(crate) fn format_grep_output(
         if raw.incomplete {
             return format!(
                 "No matches for pattern `{}`{fallback} in the files searched before the \
-                 search time budget ran out; the pattern can still be present. Narrow the path \
+                 search time budget ran out; the pattern can still be present. {}Narrow the path \
                  or the pattern and search again.",
-                echo(pattern)
+                echo(pattern),
+                raw.next_offset
+                    .map(|offset| format!("Call again with offset={offset} to continue. "))
+                    .unwrap_or_default()
             );
         }
         return format!("No matches for pattern `{}`{fallback}.", echo(pattern));
@@ -1072,7 +1088,14 @@ pub(crate) fn format_grep_output(
                 .to_owned(),
         );
     }
-    if raw.has_more {
+    if raw.has_more
+        && let Some(offset) = raw.next_offset
+    {
+        notices.push(format!(
+            "limit reached: {} matches in {} file(s); more files remain, call again with offset={offset} to continue (same pattern and path), or narrow the pattern",
+            raw.match_count, raw.file_count,
+        ));
+    } else if raw.has_more {
         notices.push(format!(
             "hard match limit reached: {} matches in {} file(s), {rendered} source lines rendered; increase limit (maximum {max_limit}) or narrow the pattern",
             raw.match_count, raw.file_count,
@@ -1088,11 +1111,14 @@ pub(crate) fn format_grep_output(
         ));
     }
     if raw.incomplete {
-        notices.push(
+        let resume = raw
+            .next_offset
+            .map(|offset| format!("call again with offset={offset} to continue, or "))
+            .unwrap_or_default();
+        notices.push(format!(
             "search time budget reached before all files were searched; results may be \
-             incomplete, narrow the path or pattern"
-                .to_owned(),
-        );
+             incomplete, {resume}narrow the path or pattern"
+        ));
     }
     if !raw.has_more && (raw.match_count > 1 || raw.rendered_line_count != raw.match_count) {
         notices.push(format!(
@@ -1399,6 +1425,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offset_pages_through_every_matching_file_exactly_once() {
+        let directory = tempdir().unwrap();
+        for i in 0..25 {
+            std::fs::write(directory.path().join(format!("f{i:02}.txt")), "needle\n").unwrap();
+        }
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let mut seen = Vec::new();
+        let mut offset = 0;
+        let mut pages = 0;
+        loop {
+            let raw = index
+                .grep(
+                    "needle".into(),
+                    None,
+                    10,
+                    0,
+                    GrepMode::PlainText,
+                    offset,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            pages += 1;
+            seen.extend(raw.lines.iter().cloned());
+            let next = raw.next_offset;
+            let output = format_grep_output(raw, "needle", 10, 500);
+            match next {
+                Some(next) => {
+                    assert!(output.contains(&format!("offset={next}")), "{output}");
+                    assert!(next > offset, "offset must advance");
+                    offset = next;
+                }
+                None => {
+                    assert!(!output.contains("offset="), "{output}");
+                    break;
+                }
+            }
+            assert!(pages < 10, "paging did not terminate");
+        }
+        assert!(pages >= 3, "limit 10 over 25 files needs several pages");
+        seen.sort();
+        let expected: Vec<String> = (0..25).map(|i| format!("f{i:02}.txt:1:needle")).collect();
+        assert_eq!(seen, expected, "every match exactly once across pages");
+    }
+
+    #[tokio::test]
     async fn files_defining_the_symbol_are_listed_first() {
         let directory = tempdir().unwrap();
         // `a_usage.rs` sorts before `z_def.rs`, so path order alone would put
@@ -1417,6 +1489,7 @@ mod tests {
                 50,
                 0,
                 GrepMode::PlainText,
+                0,
                 CancellationToken::new(),
             )
             .await
@@ -1439,6 +1512,7 @@ mod tests {
                 50,
                 0,
                 GrepMode::PlainText,
+                0,
                 CancellationToken::new(),
             )
             .await
@@ -1467,6 +1541,7 @@ mod tests {
                 10,
                 0,
                 GrepMode::PlainText,
+                0,
                 CancellationToken::new(),
             )
             .await
@@ -1490,6 +1565,7 @@ mod tests {
             rendered_line_count: 1,
             has_more: false,
             incomplete: false,
+            next_offset: None,
             capped_files: 0,
             regex_fallback_error: None,
             literal_fallback: false,
@@ -1512,6 +1588,7 @@ mod tests {
             rendered_line_count: 600,
             has_more: true,
             incomplete: false,
+            next_offset: None,
             capped_files: 0,
             regex_fallback_error: None,
             literal_fallback: false,
@@ -1528,6 +1605,7 @@ mod tests {
                 rendered_line_count: 0,
                 has_more: false,
                 incomplete: false,
+                next_offset: None,
                 capped_files: 0,
                 regex_fallback_error: None,
                 literal_fallback: false,
@@ -1547,6 +1625,7 @@ mod tests {
                 rendered_line_count: 0,
                 has_more: false,
                 incomplete: true,
+                next_offset: None,
                 capped_files: 0,
                 regex_fallback_error: None,
                 literal_fallback: false,
@@ -1565,6 +1644,7 @@ mod tests {
                 rendered_line_count: 1,
                 has_more: false,
                 incomplete: false,
+                next_offset: None,
                 capped_files: 0,
                 regex_fallback_error: Some("bad regex".into()),
                 literal_fallback: false,

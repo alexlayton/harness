@@ -51,7 +51,13 @@ impl Tool for GrepTool {
                             "minimum": 1,
                             "maximum": MAX_GREP_LIMIT,
                             "default": DEFAULT_GREP_LIMIT,
-                            "description": "Maximum number of matches to return"
+                            "description": "Approximate number of matches per page; the file that fills the page is shown in full, so a few more may appear"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": 0,
+                            "description": "Where to resume after a page filled: pass the offset=N value from the previous result's footer, with the same pattern, mode and path"
                         },
                         "context": {
                             "type": "integer",
@@ -125,6 +131,13 @@ impl Tool for GrepTool {
                 _ => return error("grep", "context must be an integer between 0 and 20"),
             },
         };
+        let offset = match args.get("offset") {
+            None => 0,
+            Some(value) => match value.as_u64() {
+                Some(value) => value as usize,
+                None => return error("grep", "offset must be a non-negative integer"),
+            },
+        };
         if cancel.is_cancelled() {
             return error(&format!("grep {pattern}"), "cancelled");
         }
@@ -134,7 +147,7 @@ impl Tool for GrepTool {
         };
         let result = self
             .index
-            .grep(pattern.clone(), path, limit, context, mode, cancel)
+            .grep(pattern.clone(), path, limit, context, mode, offset, cancel)
             .await;
         match result {
             Ok(raw) => {

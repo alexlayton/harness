@@ -49,7 +49,13 @@ impl Tool for MultiGrepTool {
                             "minimum": 1,
                             "maximum": MAX_GREP_LIMIT,
                             "default": DEFAULT_LIMIT,
-                            "description": "Hard aggregate match limit"
+                            "description": "Approximate number of matches per page; the file that fills the page is shown in full"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": 0,
+                            "description": "Where to resume after a page filled: pass the offset=N value from the previous result's footer, with the same patterns and path"
                         },
                         "context": {
                             "type": "integer",
@@ -116,13 +122,20 @@ impl Tool for MultiGrepTool {
                 _ => return error("multigrep", "context must be an integer between 0 and 20"),
             },
         };
+        let offset = match args.get("offset") {
+            None => 0,
+            Some(value) => match value.as_u64() {
+                Some(value) => value as usize,
+                None => return error("multigrep", "offset must be a non-negative integer"),
+            },
+        };
         let summary = match path.as_deref() {
             Some(path) => format!("multigrep {} patterns in {path}", patterns.len()),
             None => format!("multigrep {} patterns", patterns.len()),
         };
         match self
             .index
-            .multi_grep(patterns, path, limit, context, cancel)
+            .multi_grep(patterns, path, limit, context, offset, cancel)
             .await
         {
             Ok(raw) => ToolOutput {
