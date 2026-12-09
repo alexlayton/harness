@@ -9,7 +9,7 @@ async-trait = "0.1"
 base64 = "0.22"
 diff = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-fff-search = { version = "0.11.0", default-features = false, features = ["ripgrep"] }
+fff-search = { version = "0.11.0", default-features = false, features = ["ripgrep", "definitions"] }
 ignore = "0.4"
 llm.workspace = true
 monty = "=1.0.0-beta.2"

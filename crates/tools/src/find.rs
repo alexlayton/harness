@@ -325,6 +325,9 @@ impl FileSearchIndex {
             before_context: context,
             after_context: context,
             trim_whitespace: true,
+            // Cheap (~2%) tagging of lines that look like definitions, used to
+            // list the files that define a symbol before those that only use it.
+            classify_definitions: true,
             time_budget_ms: GREP_TIME_BUDGET_MS,
             ..GrepSearchOptions::default()
         };
@@ -371,6 +374,9 @@ impl FileSearchIndex {
             before_context: context,
             after_context: context,
             trim_whitespace: true,
+            // Cheap (~2%) tagging of lines that look like definitions, used to
+            // list the files that define a symbol before those that only use it.
+            classify_definitions: true,
             time_budget_ms: GREP_TIME_BUDGET_MS,
             ..GrepSearchOptions::default()
         };
@@ -755,6 +761,7 @@ fn collect_grep_result(
 ) -> Result<GrepRawOutput, String> {
     let mut source_lines: BTreeMap<(String, u64), (String, bool)> = BTreeMap::new();
     let mut matched_files = BTreeSet::new();
+    let mut definition_files = BTreeSet::new();
     let mut per_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut match_count = 0usize;
     let mut hard_truncated = false;
@@ -775,6 +782,9 @@ fn collect_grep_result(
         match_count += 1;
         *per_file.entry(path.clone()).or_default() += 1;
         matched_files.insert(path.clone());
+        if m.is_definition {
+            definition_files.insert(path.clone());
+        }
         let before_count = m.context_before.len();
         for (index, line) in m.context_before.iter().enumerate() {
             let line_number = m.line_number.saturating_sub((before_count - index) as u64);
@@ -797,12 +807,20 @@ fn collect_grep_result(
         }
     }
 
-    let lines = source_lines
+    let mut ordered = source_lines
         .into_iter()
         .map(|((path, line_number), (content, is_match))| {
             let separator = if is_match { ':' } else { '-' };
-            format!("{path}{separator}{line_number}{separator}{content}")
+            let line = format!("{path}{separator}{line_number}{separator}{content}");
+            (path, line)
         })
+        .collect::<Vec<_>>();
+    // Stable, so files keep path order within each group and lines stay in
+    // line order: definitions first, then everything else.
+    ordered.sort_by_key(|(path, _)| !definition_files.contains(path));
+    let lines = ordered
+        .into_iter()
+        .map(|(_, line)| line)
         .collect::<Vec<_>>();
     let rendered_line_count = lines.len();
     Ok(GrepRawOutput {
@@ -1311,6 +1329,34 @@ mod tests {
         assert!(output.contains("truncated"));
         assert!(output.contains("increase limit"));
         assert!(output.len() <= MAX_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn files_defining_the_symbol_are_listed_first() {
+        let directory = tempdir().unwrap();
+        // `a_usage.rs` sorts before `z_def.rs`, so path order alone would put
+        // the use ahead of the definition.
+        std::fs::write(
+            directory.path().join("a_usage.rs"),
+            "let x = Widget::new();\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("z_def.rs"), "pub struct Widget {}\n").unwrap();
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let raw = index
+            .grep(
+                "Widget".into(),
+                None,
+                50,
+                0,
+                GrepMode::PlainText,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.lines.len(), 2, "{:?}", raw.lines);
+        assert!(raw.lines[0].starts_with("z_def.rs:1:"), "{:?}", raw.lines);
+        assert!(raw.lines[1].starts_with("a_usage.rs:1:"), "{:?}", raw.lines);
     }
 
     #[tokio::test]

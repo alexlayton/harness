@@ -69,7 +69,7 @@ impl Tool for GrepTool {
                 "Search file contents",
                 [
                     "Use grep for content search instead of shell searches.".to_owned(),
-                    "Matches use path:line:content; context lines use path-line-content.".to_owned(),
+                    "Matches use path:line:content; context lines use path-line-content. Files with a definition-looking match (fn, struct, class, ...) are listed first.".to_owned(),
                 ],
             ),
         }
