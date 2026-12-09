@@ -867,14 +867,14 @@ impl Tool for FindTool {
         ToolSpec {
             definition: ToolDefinition {
                 name: "find".into(),
-                description: "Search indexed project files and directories using a fuzzy FFF query. Queries may include filename/glob constraints such as *.rs or **/*.json. Results respect repository ignore rules and are returned as paths relative to the workspace.".into(),
+                description: "Search indexed project files and directories using a fuzzy FFF query. Plain words match fuzzily against paths; add space-separated constraints to narrow them: `*.rs` or `**/*.json` (glob), `!test` (exclude), `status:modified|untracked|staged` (git state), and a trailing `/` for directories only, e.g. `parser *.rs !test`. Strong matches come first and weak fuzzy ones are dropped. Results respect repository ignore rules and are returned as paths relative to the workspace.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "Fuzzy filename or path query, optionally including FFF glob constraints"
+                            "description": "Fuzzy filename or path query, optionally with constraints such as *.rs, !test or status:modified"
                         },
                         "path": {
                             "type": "string",
@@ -1288,6 +1288,73 @@ mod tests {
         assert!(!result.paths.iter().any(|path| path.contains("ignored")));
         #[cfg(unix)]
         assert!(!result.paths.iter().any(|path| path == "src/link.rs"));
+    }
+
+    #[tokio::test]
+    async fn documented_constraints_narrow_the_results() {
+        let directory = tempdir().unwrap();
+        for name in [
+            "pkg/src/parser.rs",
+            "pkg/src/parser_test.rs",
+            "pkg/docs/parser.md",
+            "pkg/lib/parser.rs",
+        ] {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let paths = |query: &'static str| {
+            let index = &index;
+            async move {
+                let mut paths = wait_for_results(index, query).await.paths;
+                paths.sort();
+                paths
+            }
+        };
+        assert_eq!(
+            paths("parser *.rs").await,
+            [
+                "pkg/lib/parser.rs",
+                "pkg/src/parser.rs",
+                "pkg/src/parser_test.rs"
+            ]
+        );
+        assert_eq!(
+            paths("parser *.rs !test").await,
+            ["pkg/lib/parser.rs", "pkg/src/parser.rs"]
+        );
+        assert_eq!(
+            paths("lib/").await,
+            ["pkg/lib/"],
+            "trailing slash = directories only"
+        );
+        assert_eq!(paths("parser *.md").await, ["pkg/docs/parser.md"]);
+    }
+
+    #[tokio::test]
+    async fn git_status_constraint_selects_changed_files() {
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let directory = tempdir().unwrap();
+        if !git(directory.path(), &["init", "-q"]) {
+            return; // no git available; nothing to verify
+        }
+        std::fs::write(directory.path().join("kept.txt"), "a").unwrap();
+        std::fs::write(directory.path().join("changed.txt"), "a").unwrap();
+        assert!(git(directory.path(), &["add", "."]));
+        assert!(git(directory.path(), &["commit", "-q", "-m", "init"]));
+        std::fs::write(directory.path().join("changed.txt"), "b").unwrap();
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let result = wait_for_results(&index, "txt status:modified").await;
+        assert_eq!(result.paths, ["changed.txt"]);
     }
 
     #[tokio::test]
