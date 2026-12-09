@@ -9,12 +9,13 @@ use crate::device_code::{
     AuthEvent, DeviceCode, PollResult, parse_device_code, parse_u64, required_string,
 };
 use crate::error::{AuthError, Result};
-use crate::storage::{AuthStore, CopilotCredential};
+use crate::storage::{AuthStore, CopilotCredential, CopilotModelThinking};
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
 };
 use reqwest::{Client, Url};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -454,12 +455,14 @@ impl GithubCopilotClient {
         parse_copilot_token(&value, bearer_token, domain)
     }
 
-    pub async fn fetch_available_model_ids(
+    /// Fetch the account's usable model ids and their thinking capabilities
+    /// from one `/models` response.
+    pub async fn fetch_models(
         &self,
         copilot_token: &str,
         enterprise_domain: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>> {
+    ) -> Result<CopilotModelList> {
         let domain = normalize_domain(enterprise_domain)?;
         let base_url = self
             .api_base_url
@@ -494,7 +497,10 @@ impl GithubCopilotClient {
             value = read_json_bounded(response) => value.map_err(|_| AuthError::DeviceFlowFailed("invalid Copilot models response".into()))?,
         };
         let fallback = base_url == "https://api.individual.githubcopilot.com";
-        parse_available_model_ids_value(&value, fallback)
+        Ok(CopilotModelList {
+            ids: parse_available_model_ids_value(&value, fallback)?,
+            thinking: parse_model_thinking_value(&value),
+        })
     }
 
     /// Token-derived Copilot proxy endpoints must be HTTPS without embedded
@@ -578,15 +584,15 @@ impl GithubCopilotClient {
             let mut enriched = credential.clone();
             let discovery = tokio::time::timeout(
                 MODEL_DISCOVERY_TIMEOUT,
-                client.fetch_available_model_ids(&credential.access, domain.as_deref(), cancel),
+                client.fetch_models(&credential.access, domain.as_deref(), cancel),
             )
             .await;
             match discovery {
-                Ok(Ok(ids)) => enriched.available_model_ids = ids,
+                Ok(Ok(models)) => models.apply_to(&mut enriched),
                 Ok(Err(AuthError::Cancelled)) => return Err(AuthError::Cancelled),
                 Ok(Err(_)) | Err(_) => {}
             }
-            if enriched.available_model_ids != credential.available_model_ids {
+            if enriched != credential {
                 persist(&enriched)?;
             }
             Ok::<_, AuthError>(enriched)
@@ -773,6 +779,63 @@ pub fn parse_available_model_ids_value(
     }
 }
 
+/// Model discovery result: the usable ids plus per-model thinking support.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopilotModelList {
+    pub ids: Vec<String>,
+    pub thinking: BTreeMap<String, CopilotModelThinking>,
+}
+
+impl CopilotModelList {
+    /// Store this discovery result on `credential`.
+    fn apply_to(self, credential: &mut CopilotCredential) {
+        credential.available_model_ids = self.ids;
+        credential.model_thinking = self.thinking;
+    }
+}
+
+/// Extract `capabilities.supports` thinking fields from a `/models`
+/// response, keyed by model id. Models that report neither adaptive thinking
+/// nor a budget range are omitted: Copilot's own client only enables
+/// thinking when one of the two is present.
+pub fn parse_model_thinking_value(value: &Value) -> BTreeMap<String, CopilotModelThinking> {
+    let budget = |supports: &Value, key: &str| {
+        supports
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|tokens| u32::try_from(tokens).ok())
+    };
+    let mut thinking = BTreeMap::new();
+    let Some(data) = value.get("data").and_then(Value::as_array) else {
+        return thinking;
+    };
+    for item in data {
+        let (Some(id), Some(supports)) = (
+            item.get("id").and_then(Value::as_str),
+            item.get("capabilities").and_then(|c| c.get("supports")),
+        ) else {
+            continue;
+        };
+        let entry = CopilotModelThinking {
+            adaptive: supports.get("adaptive_thinking").and_then(Value::as_bool) == Some(true),
+            min_budget: budget(supports, "min_thinking_budget"),
+            max_budget: budget(supports, "max_thinking_budget"),
+            efforts: supports
+                .get("reasoning_effort")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        };
+        if entry.adaptive || (entry.min_budget.is_some() && entry.max_budget.is_some()) {
+            thinking.insert(id.to_owned(), entry);
+        }
+    }
+    thinking
+}
+
 fn push_unique(values: &mut Vec<String>, value: &str) {
     if !values.iter().any(|existing| existing == value) {
         values.push(value.to_owned());
@@ -932,9 +995,9 @@ impl CopilotAuth {
         // stalled /models request must not hold the single-flight lock
         // indefinitely. Keep the last known list on timeout or failure;
         // an explicit model-list refresh still reports endpoint errors.
-        if let Ok(Ok(available_model_ids)) = tokio::time::timeout(
+        if let Ok(Ok(models)) = tokio::time::timeout(
             MODEL_DISCOVERY_TIMEOUT,
-            self.client.fetch_available_model_ids(
+            self.client.fetch_models(
                 &refreshed.access,
                 refreshed.enterprise_url.as_deref(),
                 &cancel,
@@ -942,9 +1005,10 @@ impl CopilotAuth {
         )
         .await
         {
-            refreshed.available_model_ids = available_model_ids;
+            models.apply_to(&mut refreshed);
         } else {
             refreshed.available_model_ids = old.available_model_ids.clone();
+            refreshed.model_thinking = old.model_thinking.clone();
         }
         // Compare and save under the auth-file lock. A separate process may
         // have rotated the credential while this exchange and enrichment were
@@ -965,21 +1029,22 @@ impl CopilotAuth {
     pub async fn refresh_available_model_ids(&self) -> Result<Vec<String>> {
         let credential = self.ensure_valid().await?;
         let cancel = CancellationToken::new();
-        let ids = self
+        let models = self
             .client
-            .fetch_available_model_ids(
+            .fetch_models(
                 &credential.access,
                 credential.enterprise_url.as_deref(),
                 &cancel,
             )
             .await?;
+        let ids = models.ids.clone();
         // Discovery is optional enrichment, not a token refresh. Another
         // process can rotate the token while /models is in flight. Serialize
         // local refreshers, then compare under the auth-file lock so the old
         // token cannot be restored by a late model-list response.
         let _guard = self.refresh_lock.lock().await;
         let mut updated = credential.clone();
-        updated.available_model_ids = ids.clone();
+        models.apply_to(&mut updated);
         if self.store.save_copilot_if_current(&credential, &updated)? {
             *self
                 .credential
@@ -1242,6 +1307,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback, vec!["policy-only"]);
+    }
+
+    #[test]
+    fn parses_thinking_capabilities_per_model() {
+        let thinking = parse_model_thinking_value(&json!({"data": [
+            {"id":"claude-opus-4.7", "capabilities":{"supports":{
+                "adaptive_thinking":true, "reasoning_effort":["low","medium","high"]}}},
+            {"id":"claude-sonnet-4.5", "capabilities":{"supports":{
+                "thinking":true, "min_thinking_budget":1024, "max_thinking_budget":32000}}},
+            {"id":"half-budget", "capabilities":{"supports":{"max_thinking_budget":32000}}},
+            {"id":"gpt-4.1", "capabilities":{"supports":{"tool_calls":true}}}
+        ]}));
+        assert_eq!(
+            thinking.keys().collect::<Vec<_>>(),
+            ["claude-opus-4.7", "claude-sonnet-4.5"]
+        );
+        assert_eq!(
+            thinking["claude-opus-4.7"],
+            CopilotModelThinking {
+                adaptive: true,
+                min_budget: None,
+                max_budget: None,
+                efforts: vec!["low".into(), "medium".into(), "high".into()],
+            }
+        );
+        assert_eq!(thinking["claude-sonnet-4.5"].min_budget, Some(1024));
+        assert_eq!(thinking["claude-sonnet-4.5"].max_budget, Some(32000));
+        assert!(!thinking["claude-sonnet-4.5"].adaptive);
     }
 
     #[test]

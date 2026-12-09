@@ -19,6 +19,23 @@ pub struct AnthropicMessagesClient {
     /// `x-api-key` header is omitted.  Defaults to the dual-header behaviour
     /// used by the Anthropic API and zen-compatible proxies.
     bearer_only: bool,
+    /// Extended thinking to request; `None` keeps the historical behaviour
+    /// of never sending the parameter.
+    thinking: Option<ThinkingRequest>,
+    /// Opaque-state tag for signed thinking replay; see
+    /// [`AnthropicMessagesClient::with_signed_replay`].
+    replay_tag: Option<&'static str>,
+}
+
+/// Extended-thinking parameters for one Messages request. The provider picks
+/// the shape from the model's capabilities, so it travels beside the
+/// portable `CompletionRequest` rather than inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThinkingRequest {
+    /// `thinking: {type: "adaptive"}`, plus `output_config.effort` when set.
+    Adaptive { effort: Option<&'static str> },
+    /// `thinking: {type: "enabled", budget_tokens}`.
+    Budget(u32),
 }
 
 impl AnthropicMessagesClient {
@@ -57,7 +74,24 @@ impl AnthropicMessagesClient {
             api_key: api_key.into(),
             extra_headers,
             bearer_only,
+            thinking: None,
+            replay_tag: None,
         }
+    }
+
+    /// Request extended thinking (or not, with `None`).
+    pub fn with_thinking(mut self, thinking: Option<ThinkingRequest>) -> Self {
+        self.thinking = thinking;
+        self
+    }
+
+    /// Keep each response's signed thinking blocks as opaque state tagged
+    /// `tag`, and send them back verbatim on later turns. With thinking
+    /// enabled the API rejects a tool-use continuation whose assistant turn
+    /// lost its signed thinking, so any thinking-enabled caller needs this.
+    pub fn with_signed_replay(mut self, tag: &'static str) -> Self {
+        self.replay_tag = Some(tag);
+        self
     }
 
     pub async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
@@ -66,12 +100,22 @@ impl AnthropicMessagesClient {
             .http
             .post(format!("{}/messages", self.base_url))
             .headers(self.headers())
-            .json(&build_request_body(req))
+            .json(&build_request_body_with(
+                req,
+                self.thinking.as_ref(),
+                self.replay_tag,
+            ))
             .send()
             .await
             .map_err(LlmError::Network)?;
         let response = crate::http::check_status_with_secret(response, &self.api_key).await?;
-        Ok(event_stream(stream_response(response), &self.api_key))
+        let sse = stream_response(response);
+        Ok(match self.replay_tag {
+            Some(tag) => {
+                super::drive_parser_stream(sse, SignedReplayParser::new(tag), &self.api_key)
+            }
+            None => event_stream(sse, &self.api_key),
+        })
     }
 
     fn headers(&self) -> HeaderMap {
@@ -94,6 +138,16 @@ impl AnthropicMessagesClient {
 }
 
 pub fn build_request_body(req: &CompletionRequest) -> Value {
+    build_request_body_with(req, None, None)
+}
+
+/// [`build_request_body`] with optional extended thinking and replay of
+/// signed assistant blocks stored under `replay_tag`.
+pub fn build_request_body_with(
+    req: &CompletionRequest,
+    thinking: Option<&ThinkingRequest>,
+    replay_tag: Option<&str>,
+) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), Value::String(req.model.clone()));
     body.insert("max_tokens".into(), json!(req.max_tokens.unwrap_or(32_768)));
@@ -115,7 +169,7 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
             }]),
         );
     }
-    let mut messages = convert_messages(&req.messages);
+    let mut messages = convert_messages_replaying(&req.messages, replay_tag);
     // Third breakpoint (of four allowed): the end of the conversation, so
     // the next turn reads the whole prior history from cache instead of
     // paying for it again. Thinking blocks cannot carry cache_control.
@@ -140,11 +194,29 @@ pub fn build_request_body(req: &CompletionRequest) -> Value {
         }
         body.insert("tools".into(), Value::Array(tools));
     }
-    if let Some(temperature) = req.temperature {
-        body.insert("temperature".into(), json!(temperature));
+    match thinking {
+        // Without an explicit request, deliberately do not send the extended
+        // thinking parameter.  A zen proxy may still emit thinking blocks for
+        // a model that enables them itself.
+        None => {
+            if let Some(temperature) = req.temperature {
+                body.insert("temperature".into(), json!(temperature));
+            }
+        }
+        // The API rejects a custom temperature alongside thinking.
+        Some(ThinkingRequest::Adaptive { effort }) => {
+            body.insert("thinking".into(), json!({"type": "adaptive"}));
+            if let Some(effort) = effort {
+                body.insert("output_config".into(), json!({"effort": effort}));
+            }
+        }
+        Some(ThinkingRequest::Budget(budget)) => {
+            body.insert(
+                "thinking".into(),
+                json!({"type": "enabled", "budget_tokens": budget}),
+            );
+        }
     }
-    // Deliberately do not send the extended thinking parameter.  A zen proxy
-    // may still emit thinking blocks for a model that enables them itself.
     body.insert("stream".into(), Value::Bool(true));
     Value::Object(body)
 }
@@ -176,6 +248,13 @@ fn system_text(req: &CompletionRequest) -> String {
 /// In particular, a run of local Tool messages is represented by one user
 /// message, as required by the Messages API.
 pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
+    convert_messages_replaying(messages, None)
+}
+
+/// [`convert_messages`], except an assistant message carrying opaque state
+/// tagged `replay_tag` is sent as its recorded blocks, so signed thinking
+/// stays byte-identical and in its original position.
+fn convert_messages_replaying(messages: &[Message], replay_tag: Option<&str>) -> Vec<Value> {
     let mut result = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
     // Error results cannot carry images on this API, so theirs follow the
@@ -233,6 +312,10 @@ pub fn convert_messages(messages: &[Message]) -> Vec<Value> {
                 result.push(json!({ "role": "user", "content": blocks }));
             }
             Role::Assistant => {
+                if let Some(blocks) = replay_tag.and_then(|tag| replay_blocks_for(message, tag)) {
+                    result.push(json!({ "role": "assistant", "content": blocks }));
+                    continue;
+                }
                 let mut blocks = Vec::new();
                 for content in &message.content {
                     match content {
@@ -667,6 +750,164 @@ fn event_stream(sse: crate::sse::SseStream, secret: &str) -> EventStream {
     super::drive_parser_stream(sse, AnthropicParser::new(), secret)
 }
 
+/// Recorded blocks for an assistant message, when it carries valid opaque
+/// state under `tag`.
+fn replay_blocks_for(message: &Message, tag: &str) -> Option<Vec<Value>> {
+    message.content.iter().find_map(|content| match content {
+        Content::Opaque { provider, data } if provider == tag => signed_blocks(data),
+        _ => None,
+    })
+}
+
+/// Validate recorded assistant blocks: only replayable block types, and at
+/// least one signed thinking block (otherwise the plain conversion is
+/// equivalent and there is nothing to preserve).
+fn signed_blocks(data: &Value) -> Option<Vec<Value>> {
+    let blocks = data.get("blocks")?.as_array()?;
+    let nonempty = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty());
+    let valid = blocks.iter().all(|block| match block["type"].as_str() {
+        Some("thinking") => block["thinking"].is_string() && nonempty(&block["signature"]),
+        Some("redacted_thinking") => nonempty(&block["data"]),
+        Some("text") => block["text"].is_string(),
+        Some("tool_use") => {
+            nonempty(&block["id"]) && nonempty(&block["name"]) && block["input"].is_object()
+        }
+        _ => false,
+    });
+    let signed = blocks.iter().any(|block| {
+        matches!(
+            block["type"].as_str(),
+            Some("thinking" | "redacted_thinking")
+        )
+    });
+    (valid && signed).then(|| blocks.clone())
+}
+
+/// Wraps [`AnthropicParser`] and records the response's content blocks in
+/// order, emitting them as opaque state when the message completes. Only
+/// responses with signed thinking produce state, so a model that did not
+/// think leaves history exactly as before.
+struct SignedReplayParser {
+    inner: AnthropicParser,
+    tag: &'static str,
+    blocks: BTreeMap<u64, Value>,
+    /// A block type that cannot be replayed (for example a server tool)
+    /// was seen; replaying a partial turn would be wrong, so record nothing.
+    unsupported: bool,
+    emitted: bool,
+}
+
+impl SignedReplayParser {
+    fn new(tag: &'static str) -> Self {
+        Self {
+            inner: AnthropicParser::new(),
+            tag,
+            blocks: BTreeMap::new(),
+            unsupported: false,
+            emitted: false,
+        }
+    }
+
+    fn observe(&mut self, payload: &str) {
+        // Malformed payloads are reported by the inner parser.
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        let Some(index) = value.get("index").and_then(as_u64) else {
+            return;
+        };
+        match value["type"].as_str() {
+            Some("content_block_start") => {
+                let block = &value["content_block"];
+                let recorded = match block["type"].as_str() {
+                    Some("text") => {
+                        json!({"type": "text", "text": block["text"].as_str().unwrap_or_default()})
+                    }
+                    Some("thinking") => json!({
+                        "type": "thinking",
+                        "thinking": block["thinking"].as_str().unwrap_or_default(),
+                        "signature": block["signature"].as_str().unwrap_or_default(),
+                    }),
+                    Some("redacted_thinking") => {
+                        json!({"type": "redacted_thinking", "data": block["data"].clone()})
+                    }
+                    // Input is filled from the completed call, which has the
+                    // same parse and validation as the executed arguments.
+                    Some("tool_use") => json!({
+                        "type": "tool_use",
+                        "id": block["id"].clone(),
+                        "name": block["name"].clone(),
+                        "input": {},
+                    }),
+                    _ => {
+                        self.unsupported = true;
+                        return;
+                    }
+                };
+                self.blocks.insert(index, recorded);
+            }
+            Some("content_block_delta") => {
+                let delta = &value["delta"];
+                let (key, source) = match delta["type"].as_str() {
+                    Some("text_delta") => ("text", "text"),
+                    Some("thinking_delta") => ("thinking", "thinking"),
+                    Some("signature_delta") => ("signature", "signature"),
+                    _ => return,
+                };
+                if let Some(block) = self.blocks.get_mut(&index)
+                    && block.get(key).is_some()
+                    && let Some(fragment) = delta[source].as_str()
+                {
+                    let mut text = block[key].as_str().unwrap_or_default().to_owned();
+                    text.push_str(fragment);
+                    block[key] = json!(text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl super::StreamParser for SignedReplayParser {
+    fn parse_event(&mut self, event: &SseEvent) -> Result<Vec<StreamEvent>, LlmError> {
+        if !self.inner.is_done() {
+            self.observe(&event.data);
+        }
+        let mut events = self.inner.parse_event(event)?;
+        for event in &events {
+            if let StreamEvent::ToolCallComplete(call) = event {
+                for block in self.blocks.values_mut() {
+                    if block["type"] == "tool_use" && block["id"].as_str() == Some(&call.id) {
+                        block["input"] = call.arguments.clone();
+                    }
+                }
+            }
+        }
+        if self.inner.is_done() && !self.emitted {
+            self.emitted = true;
+            let data = json!({"blocks": self.blocks.values().collect::<Vec<_>>()});
+            if !self.unsupported && signed_blocks(&data).is_some() {
+                events.insert(
+                    0,
+                    StreamEvent::OpaqueState {
+                        provider: self.tag.into(),
+                        data,
+                    },
+                );
+            }
+        }
+        Ok(events)
+    }
+
+    fn is_done(&self) -> bool {
+        self.inner.is_done()
+    }
+
+    fn finish(&mut self) -> Result<Vec<StreamEvent>, LlmError> {
+        self.inner.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,6 +1241,178 @@ mod tests {
         assert_eq!(wire[2]["role"], "user");
         assert_eq!(wire[2]["content"].as_array().unwrap().len(), 2);
         assert_eq!(wire[2]["content"][1]["is_error"], true);
+    }
+
+    fn thinking_request(reasoning: crate::ReasoningPolicy) -> CompletionRequest {
+        CompletionRequest {
+            model: "claude-test".into(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: Vec::new(),
+            max_tokens: Some(32_000),
+            temperature: Some(0.2),
+            reasoning,
+            session_id: None,
+            reasoning_summary: Default::default(),
+        }
+    }
+
+    #[test]
+    fn thinking_request_shapes_body_and_drops_temperature() {
+        let req = thinking_request(crate::ReasoningPolicy::Auto);
+        let plain = build_request_body(&req);
+        assert!(plain.get("thinking").is_none());
+        assert!(plain["temperature"].is_number());
+
+        let adaptive = build_request_body_with(
+            &req,
+            Some(&ThinkingRequest::Adaptive {
+                effort: Some("medium"),
+            }),
+            None,
+        );
+        assert_eq!(adaptive["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(adaptive["output_config"], json!({"effort": "medium"}));
+        assert!(adaptive.get("temperature").is_none());
+
+        let no_effort = build_request_body_with(
+            &req,
+            Some(&ThinkingRequest::Adaptive { effort: None }),
+            None,
+        );
+        assert!(no_effort.get("output_config").is_none());
+
+        let budget = build_request_body_with(&req, Some(&ThinkingRequest::Budget(4096)), None);
+        assert_eq!(
+            budget["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
+        );
+        assert!(budget.get("output_config").is_none());
+        assert!(budget.get("temperature").is_none());
+    }
+
+    fn replay_events(payloads: &[&str]) -> Vec<StreamEvent> {
+        use crate::dialects::StreamParser;
+        let mut parser = SignedReplayParser::new("test-tag");
+        payloads
+            .iter()
+            .flat_map(|data| {
+                parser
+                    .parse_event(&SseEvent {
+                        event: None,
+                        data: (*data).into(),
+                    })
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    const SIGNED_TOOL_TURN: &[&str] = &[
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"look."}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig=="}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"enc"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Reading."}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+
+    #[test]
+    fn signed_thinking_is_captured_and_replayed_in_order() {
+        let events = replay_events(SIGNED_TOOL_TURN);
+        let Some(StreamEvent::OpaqueState { provider, data }) = events
+            .iter()
+            .find(|event| matches!(event, StreamEvent::OpaqueState { .. }))
+        else {
+            panic!("expected opaque state, got {events:?}");
+        };
+        assert_eq!(provider, "test-tag");
+        let expected = json!([
+            {"type": "thinking", "thinking": "Let me look.", "signature": "sig=="},
+            {"type": "redacted_thinking", "data": "enc"},
+            {"type": "text", "text": "Reading."},
+            {"type": "tool_use", "id": "toolu_1", "name": "read", "input": {"path": "a"}},
+        ]);
+        assert_eq!(data["blocks"], expected);
+        // Normal events still flow, and the state precedes the tool call so
+        // the agent stores it with the same assistant turn.
+        assert!(events.contains(&StreamEvent::ReasoningDelta("Let me ".into())));
+        let opaque_at = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::OpaqueState { .. }));
+        let call_at = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolCallComplete(_)));
+        assert!(opaque_at < call_at);
+
+        let assistant = Message::assistant(vec![
+            Content::Reasoning("Let me look.".into()),
+            Content::Text("Reading.".into()),
+            Content::Opaque {
+                provider: "test-tag".into(),
+                data: data.clone(),
+            },
+            Content::ToolCall(ToolCall {
+                id: "toolu_1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a"}),
+            }),
+        ]);
+        let history = [
+            Message::user("hi"),
+            assistant,
+            Message::tool_result("toolu_1", "contents", false),
+        ];
+        let replayed = convert_messages_replaying(&history, Some("test-tag"));
+        assert_eq!(
+            replayed[1],
+            json!({"role": "assistant", "content": expected})
+        );
+        // Another provider's tag, or no tag, falls back to the plain form.
+        for tag in [Some("other"), None] {
+            let plain = convert_messages_replaying(&history, tag);
+            assert_eq!(
+                plain[1]["content"][0],
+                json!({"type": "text", "text": "Reading."})
+            );
+        }
+    }
+
+    #[test]
+    fn responses_without_signed_thinking_record_no_state() {
+        let events = replay_events(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::OpaqueState { .. }))
+        );
+        // Thinking whose signature never arrived cannot be replayed either.
+        let unsigned: Vec<&str> = SIGNED_TOOL_TURN
+            .iter()
+            .copied()
+            .filter(|line| !line.contains("signature_delta") && !line.contains("redacted"))
+            .filter(|line| !line.contains(r#""index":1"#))
+            .collect();
+        assert!(
+            !replay_events(&unsigned)
+                .iter()
+                .any(|e| matches!(e, StreamEvent::OpaqueState { .. }))
+        );
     }
 
     #[test]
