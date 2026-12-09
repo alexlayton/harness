@@ -489,6 +489,9 @@ impl Drop for FileSearchIndex {
 struct SearchOutput {
     paths: Vec<String>,
     total_matched: usize,
+    /// Fuzzy matches dropped for scoring far below the best hit. Zero when
+    /// every match was kept.
+    weaker_omitted: usize,
 }
 
 fn wait_for_scan(
@@ -564,7 +567,9 @@ fn search_sync(
 
     let scope_prefix = scope.map(|scope| format!("{scope}/"));
     let mut paths = Vec::with_capacity(result.items.len().min(requested_limit));
-    for item in result.items {
+    let mut best_score: Option<i32> = None;
+    let mut cutoff_hit = false;
+    for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -579,6 +584,14 @@ fn search_sync(
         {
             continue;
         }
+        // Fuzzy matching accepts any subsequence, so a strong hit is followed
+        // by a long tail of incidental ones (`codemode` matching
+        // `openai_codex`). Results arrive best-first; stop at a clear drop.
+        let best = *best_score.get_or_insert(score.total);
+        if score.total < weak_match_floor(best) {
+            cutoff_hit = true;
+            break;
+        }
         let path = if is_directory && !path.ends_with('/') {
             format!("{path}/")
         } else {
@@ -590,10 +603,30 @@ fn search_sync(
         }
     }
 
+    // A cutoff supersedes the limit: everything after it is weaker still, so
+    // the list is complete as far as relevance goes and must not be reported
+    // as truncated.
+    let (total_matched, weaker_omitted) = if cutoff_hit {
+        (
+            paths.len(),
+            result.total_matched.saturating_sub(paths.len()),
+        )
+    } else {
+        (result.total_matched, 0)
+    };
     Ok(SearchOutput {
         paths,
-        total_matched: result.total_matched,
+        total_matched,
+        weaker_omitted,
     })
+}
+
+/// Lowest score worth showing given the best one. Measured on this repository:
+/// strong hits for `codemode` scored 101-116 against 68 and below for the
+/// incidental ones, and `registry` scored 117 against 57. Scores are on FFF's
+/// own scale, so the threshold is relative to the best hit.
+fn weak_match_floor(best: i32) -> i32 {
+    best.saturating_mul(7) / 10
 }
 
 fn escape_glob(value: &str) -> String {
@@ -961,6 +994,11 @@ fn format_results(
             output.push('\n');
         }
         output.push_str(&notice);
+    } else if result.weaker_omitted > 0 {
+        output.push_str(&format!(
+            "[{} weaker fuzzy match(es) omitted; use a more specific query or a glob such as *.rs to see others]",
+            result.weaker_omitted
+        ));
     }
     output.trim_end_matches('\n').to_owned()
 }
@@ -1234,11 +1272,40 @@ mod tests {
         assert!(!result.paths.iter().any(|path| path == "src/link.rs"));
     }
 
+    #[tokio::test]
+    async fn weak_fuzzy_tail_is_cut_and_reported() {
+        let directory = tempdir().unwrap();
+        for name in [
+            "registry.rs",
+            "registry_tests.rs",
+            "docs/rendering_engine_notes/guide/internal_style/tokens/yaml.txt",
+            "crates/llm/src/retry.rs",
+        ] {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let result = wait_for_results(&index, "registry").await;
+        assert_eq!(
+            result.paths.first().map(String::as_str),
+            Some("registry.rs")
+        );
+        assert!(result.weaker_omitted > 0, "{:?}", result.paths);
+        assert_eq!(result.paths, ["registry.rs", "registry_tests.rs"]);
+        // A cutoff is not a limit truncation and must not claim one.
+        assert_eq!(result.total_matched, result.paths.len());
+        let output = format_results("registry", result, 100, 500);
+        assert!(output.contains("weaker fuzzy match"), "{output}");
+        assert!(!output.contains("truncated"), "{output}");
+    }
+
     #[test]
     fn output_is_bounded_and_actionable() {
         let result = SearchOutput {
             paths: (0..600).map(|i| format!("file-{i}.rs")).collect(),
             total_matched: 600,
+            weaker_omitted: 0,
         };
         let output = format_results("*.rs", result, 100, 500);
         assert!(output.contains("truncated"));
