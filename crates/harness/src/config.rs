@@ -199,7 +199,8 @@ pub struct SubagentConfig {
 /// Opt-in codemode settings parsed from `[codemode]`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodemodeConfig {
-    /// Expose selected tools through `codemode` only when explicitly enabled.
+    /// Expose selected tools as `codemode` functions only when explicitly
+    /// enabled. Built-in tools also stay direct; MCP tools are codemode-only.
     #[serde(default)]
     pub enabled: bool,
     /// Tool names to expose; an empty list selects all eligible tools.

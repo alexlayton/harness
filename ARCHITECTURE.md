@@ -139,8 +139,10 @@ filesystem access or host callbacks; it runs in-process and is not
 crash-isolated or a security sandbox. Use dedicated file tools for files and
 bash for commands, builds, and tests.
 
-Opt-in `[codemode]` folds selected parent tools into one generated `codemode`
-catalogue from that same registry. Monty calls functions through a `tools`
+Opt-in `[codemode]` exposes selected parent tools as functions in one generated
+`codemode` catalogue from that same registry. Built-in tools (`read`, `grep`, …)
+stay directly callable as well; MCP tools are folded away from native
+definitions and reachable only through codemode. Monty calls functions through a `tools`
 dictionary; calls are synchronous and sequential, with fresh state per snippet.
 Shell, calculation-only Python, subagents, and recursive code calls are excluded
 from nested execution. When codemode is enabled, standalone `python` is also
