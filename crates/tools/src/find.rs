@@ -1,9 +1,9 @@
 use super::{Concurrency, Tool, ToolOutput, ToolPrompt, ToolSpec, resolve_workspace_path};
 use async_trait::async_trait;
 use fff_search::{
-    Constraint, FFFMode, FilePicker, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepResult,
-    GrepSearchOptions, MixedItemRef, MixedSearchConfig, PaginationArgs, QueryParser,
-    SharedFilePicker, SharedFrecency, parse_grep_query,
+    Constraint, FFFMode, FilePicker, FilePickerOptions, FrecencyTracker, FuzzySearchOptions,
+    GrepMode, GrepResult, GrepSearchOptions, MixedItemRef, MixedSearchConfig, PaginationArgs,
+    QueryParser, SharedFilePicker, SharedFrecency, parse_grep_query,
 };
 use llm::ToolDefinition;
 use llm::util::truncate_utf8_prefix;
@@ -50,6 +50,13 @@ pub struct FindConfig {
     pub max_concurrent_searches: usize,
     pub default_limit: usize,
     pub max_limit: usize,
+    /// Directory for the persistent frecency (recent-activity) database that
+    /// boosts files the agent has touched. `None` disables it, which is what
+    /// tests and embedders that must not write to disk want. The database is
+    /// safe to share between workspaces, processes, and subagents: FFF pools
+    /// one LMDB environment per path within a process and LMDB arbitrates
+    /// across processes.
+    pub frecency_dir: Option<PathBuf>,
 }
 
 impl Default for FindConfig {
@@ -59,6 +66,38 @@ impl Default for FindConfig {
             max_concurrent_searches: 2,
             default_limit: DEFAULT_FIND_LIMIT,
             max_limit: MAX_FIND_LIMIT,
+            frecency_dir: None,
+        }
+    }
+}
+
+/// `$HARNESS_STATE_DIR/frecency`, else `~/.harness/frecency`.
+pub fn default_frecency_dir() -> Option<PathBuf> {
+    let non_empty = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let root = non_empty("HARNESS_STATE_DIR").or_else(|| {
+        non_empty("HOME")
+            .or_else(|| non_empty("USERPROFILE"))
+            .map(|home| home.join(".harness"))
+    })?;
+    Some(root.join("frecency"))
+}
+
+/// Open the frecency database, failing open: ranking is a nicety, so a corrupt
+/// or unwritable database must never break `find` or `grep`.
+fn open_frecency(dir: Option<&Path>) -> SharedFrecency {
+    let Some(dir) = dir else {
+        return SharedFrecency::noop();
+    };
+    let shared = SharedFrecency::default();
+    match FrecencyTracker::open(dir).and_then(|tracker| shared.init(tracker)) {
+        Ok(()) => shared,
+        Err(error) => {
+            tracing::warn!(%error, path = %dir.display(), "frecency disabled");
+            SharedFrecency::noop()
         }
     }
 }
@@ -121,7 +160,7 @@ impl FileSearchIndex {
                 let picker = SharedFilePicker::default();
                 FilePicker::new_with_shared_state(
                     picker.clone(),
-                    SharedFrecency::noop(),
+                    open_frecency(self.config.frecency_dir.as_deref()),
                     FilePickerOptions {
                         base_path: self.root.to_string_lossy().into_owned(),
                         mode: FFFMode::Ai,
@@ -1040,6 +1079,42 @@ mod tests {
             .search(query.to_owned(), None, 100, CancellationToken::new())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn frecency_promotes_recently_used_files_and_fails_open() {
+        let workspace = tempdir().unwrap();
+        for name in ["note_a.txt", "note_b.txt", "note_c.txt"] {
+            std::fs::write(workspace.path().join(name), "x").unwrap();
+        }
+        let state = tempdir().unwrap();
+        let dir = state.path().join("frecency");
+        // Seed through a second handle: FFF pools one env per path, so this
+        // is the same database the index opens below.
+        let tracker = FrecencyTracker::open(&dir).unwrap();
+        for _ in 0..5 {
+            tracker
+                .track_access(&workspace.path().join("note_c.txt").canonicalize().unwrap())
+                .unwrap();
+        }
+        let config = FindConfig {
+            frecency_dir: Some(dir),
+            ..FindConfig::default()
+        };
+        let index = FileSearchIndex::new_with_config(workspace.path(), config).unwrap();
+        let result = wait_for_results(&index, "note").await;
+        assert_eq!(result.paths.first().map(String::as_str), Some("note_c.txt"));
+        index.shutdown();
+
+        // A database that cannot be created must not break search.
+        let blocker = state.path().join("blocker");
+        std::fs::write(&blocker, "file").unwrap();
+        let config = FindConfig {
+            frecency_dir: Some(blocker.join("frecency")),
+            ..FindConfig::default()
+        };
+        let index = FileSearchIndex::new_with_config(workspace.path(), config).unwrap();
+        assert_eq!(wait_for_results(&index, "note").await.paths.len(), 3);
     }
 
     #[tokio::test]

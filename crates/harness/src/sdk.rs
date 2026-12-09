@@ -208,7 +208,8 @@ pub async fn run(prompt: String, options: RunOptions, cancel: CancellationToken)
     )?;
     let (context, tools) = tools::blocking_io(|| -> Result<_> {
         let context = project_context_for(&workspace, options.no_context_files);
-        let mut tool_config = ToolConfig::new(&workspace, config.rtk);
+        let mut tool_config = ToolConfig::new(&workspace, config.rtk)
+            .with_frecency_dir(tools::default_frecency_dir());
         if let Some(skills) = options.skill_catalog(&workspace)? {
             tool_config = tool_config.with_skills(skills);
         }

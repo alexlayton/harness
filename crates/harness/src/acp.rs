@@ -1334,7 +1334,10 @@ async fn build_session_stack(
         assembly_cancelled(&blocking_cancel)?;
         let store = SessionStore::new(&session_root, &workspace_root)?;
         assembly_cancelled(&blocking_cancel)?;
-        let tools = default_registry(ToolConfig::new(&workspace_root, false))?;
+        let tools = default_registry(
+            ToolConfig::new(&workspace_root, false)
+                .with_frecency_dir(tools::default_frecency_dir()),
+        )?;
         assembly_cancelled(&blocking_cancel)?;
         Ok::<_, anyhow::Error>((store, tools))
     });
