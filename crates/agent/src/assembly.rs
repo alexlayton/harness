@@ -173,7 +173,8 @@ impl AgentBuilder {
         self
     }
 
-    /// Expose selected parent tools through `codemode` instead of direct calls.
+    /// Expose selected parent tools as `codemode` functions. Built-in tools
+    /// stay directly callable too; selected MCP tools become codemode-only.
     /// An empty list selects every eligible tool. Nested agents keep their
     /// ordinary registries; codemode is enabled after all parent registration.
     pub fn with_codemode(mut self, tools: Vec<String>) -> Self {

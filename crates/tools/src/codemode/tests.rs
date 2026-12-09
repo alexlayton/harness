@@ -73,11 +73,13 @@ async fn nested_entry_point_is_rejected_outside_a_running_workflow() {
 
 #[tokio::test]
 async fn structured_dependent_calls_preserve_names_and_hold_gate_once() {
+    // The MCP-style name with dashes checks that names survive as `tools[...]`
+    // keys. `Echo` has no MCP origin, though, and codemode decides what to
+    // hide by origin rather than by name, so it stays a direct built-in tool.
     let (mut registry, calls) = registry("mcp__server__tool-with-dashes");
     let gate = Arc::new(tokio::sync::Mutex::new(()));
     registry.set_execution_gate(gate.clone());
     let snapshot = registry.snapshot();
-    // Built-in (non-MCP) tools stay direct alongside codemode.
     assert_eq!(snapshot.definitions.len(), 2);
     let codemode = snapshot.definitions.last().unwrap();
     assert_eq!(codemode.name, "codemode");
@@ -103,7 +105,10 @@ async fn structured_dependent_calls_preserve_names_and_hold_gate_once() {
             CancellationToken::new(),
         )
         .await;
-    assert!(!direct.is_error, "built-in tools remain directly callable");
+    assert!(
+        !direct.is_error,
+        "tools without an MCP origin remain directly callable"
+    );
 }
 
 #[tokio::test]
