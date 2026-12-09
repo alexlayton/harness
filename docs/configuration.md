@@ -221,6 +221,7 @@ and ranks them higher in `find`. It lives in `$HARNESS_STATE_DIR/frecency`, or
 `~/.harness/frecency` when the state root is not overridden, and is shared by
 every Harness process and workspace. If it cannot be opened or created, Harness
 logs a warning and ranks by path alone. Delete the directory to reset it.
+`--no-session` runs never create or read it.
 Embedders using `ToolConfig` get no database unless they call
 `with_frecency_dir`.
 

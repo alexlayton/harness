@@ -650,6 +650,12 @@ fn search_sync(
 /// incidental ones, and `registry` scored 117 against 57. Scores are on FFF's
 /// own scale, so the threshold is relative to the best hit.
 fn weak_match_floor(best: i32) -> i32 {
+    // A ratio only makes sense for positive scores; with penalties the best
+    // score can be zero or negative, and scaling it would raise the floor
+    // above the best hit itself and drop everything.
+    if best <= 0 {
+        return i32::MIN;
+    }
     best.saturating_mul(7) / 10
 }
 
@@ -1415,6 +1421,14 @@ mod tests {
         let output = format_results("registry", result, 100, 500);
         assert!(output.contains("weaker fuzzy match"), "{output}");
         assert!(!output.contains("truncated"), "{output}");
+    }
+
+    #[test]
+    fn weak_match_floor_never_exceeds_the_best_score() {
+        assert_eq!(weak_match_floor(100), 70);
+        for best in [i32::MIN, -50, -1, 0, 1, 7, i32::MAX] {
+            assert!(weak_match_floor(best) <= best, "best={best}");
+        }
     }
 
     #[test]
