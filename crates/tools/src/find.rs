@@ -169,8 +169,14 @@ impl FileSearchIndex {
                         // FFF's scan pool. Production indexes remain watched.
                         watch: !cfg!(test),
                         follow_symlinks: false,
+                        // Mmap pre-warming measured no gain. The background bigram
+                        // index prefilters grep: on a 49k-file tree a rare literal
+                        // went from ~800 ms to ~67 ms and common ones 2-3x faster,
+                        // for ~1.5 s of background work and no measurable memory.
+                        // Searches work while it builds, and the watcher keeps it
+                        // current (an edit and a new file were found within 50 ms).
                         enable_mmap_cache: false,
-                        enable_content_indexing: false,
+                        enable_content_indexing: true,
                         ..FilePickerOptions::default()
                     },
                 )
