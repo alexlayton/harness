@@ -29,6 +29,9 @@ const MAX_OUTPUT_LINES: usize = 2_000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const MAX_TRUNCATION_NOTICE_BYTES: usize = 512;
 /// Bound each copied match/context excerpt while preserving its location.
+/// Matches kept per file. FFF's own default (200) lets a handful of large
+/// files consume the whole match budget, hiding every other matching file.
+const MAX_GREP_MATCHES_PER_FILE: usize = 10;
 const MAX_GREP_CONTENT_BYTES: usize = 4 * 1024;
 const MAX_GREP_RENDER_LINE_BYTES: usize = 8 * 1024;
 const GREP_LINE_TRUNCATION: &str = " … [line truncated]";
@@ -278,7 +281,7 @@ impl FileSearchIndex {
             // page limit is soft (it finishes the current file), so Harness
             // still applies the aggregate limit while collecting below.
             page_limit: limit.saturating_add(1),
-            max_matches_per_file: limit.saturating_add(1),
+            max_matches_per_file: limit.saturating_add(1).min(MAX_GREP_MATCHES_PER_FILE),
             mode,
             before_context: context,
             after_context: context,
@@ -324,7 +327,7 @@ impl FileSearchIndex {
     ) -> Result<GrepRawOutput, String> {
         let options = GrepSearchOptions {
             page_limit: limit.saturating_add(1),
-            max_matches_per_file: limit.saturating_add(1),
+            max_matches_per_file: limit.saturating_add(1).min(MAX_GREP_MATCHES_PER_FILE),
             mode: GrepMode::PlainText,
             before_context: context,
             after_context: context,
@@ -604,6 +607,8 @@ pub(crate) struct GrepRawOutput {
     match_count: usize,
     file_count: usize,
     rendered_line_count: usize,
+    /// Files that reached the per-file match cap, so more matches may exist.
+    capped_files: usize,
     /// The hard match limit cut the results.
     has_more: bool,
     /// The search stopped before every file was searched (FFF's time
@@ -678,6 +683,7 @@ fn collect_grep_result(
 ) -> Result<GrepRawOutput, String> {
     let mut source_lines: BTreeMap<(String, u64), (String, bool)> = BTreeMap::new();
     let mut matched_files = BTreeSet::new();
+    let mut per_file: BTreeMap<String, usize> = BTreeMap::new();
     let mut match_count = 0usize;
     let mut hard_truncated = false;
     for m in &result.matches {
@@ -695,6 +701,7 @@ fn collect_grep_result(
             break;
         }
         match_count += 1;
+        *per_file.entry(path.clone()).or_default() += 1;
         matched_files.insert(path.clone());
         let before_count = m.context_before.len();
         for (index, line) in m.context_before.iter().enumerate() {
@@ -731,6 +738,10 @@ fn collect_grep_result(
         match_count,
         file_count: matched_files.len(),
         rendered_line_count,
+        capped_files: per_file
+            .values()
+            .filter(|count| **count >= MAX_GREP_MATCHES_PER_FILE)
+            .count(),
         has_more: hard_truncated,
         incomplete: !hard_truncated && result.next_file_offset > 0,
         regex_fallback_error: result.regex_fallback_error.clone(),
@@ -975,6 +986,12 @@ pub(crate) fn format_grep_output(
         notices
             .push("output size limit reached; narrow the pattern to see fewer results".to_owned());
     }
+    if raw.capped_files > 0 {
+        notices.push(format!(
+            "{} file(s) show only their first {MAX_GREP_MATCHES_PER_FILE} matches; narrow the path or pattern to see more",
+            raw.capped_files
+        ));
+    }
     if raw.incomplete {
         notices.push(
             "search time budget reached before all files were searched; results may be \
@@ -1155,6 +1172,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn per_file_cap_keeps_every_matching_file_visible() {
+        let directory = tempdir().unwrap();
+        std::fs::write(directory.path().join("big.txt"), "needle\n".repeat(100)).unwrap();
+        std::fs::write(directory.path().join("small.txt"), "needle\n").unwrap();
+        let index = FileSearchIndex::new(directory.path()).unwrap();
+        let raw = index
+            .grep(
+                "needle".into(),
+                None,
+                50,
+                0,
+                GrepMode::PlainText,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw.file_count, 2, "{:?}", raw.lines);
+        assert_eq!(raw.match_count, MAX_GREP_MATCHES_PER_FILE + 1);
+        assert_eq!(raw.capped_files, 1);
+        let output = format_grep_output(raw, "needle", 50, 500);
+        assert!(output.contains("small.txt:1:needle"), "{output}");
+        assert!(output.contains("show only their first"), "{output}");
+    }
+
+    #[tokio::test]
     async fn long_match_is_bounded_while_collecting() {
         let directory = tempdir().unwrap();
         std::fs::write(
@@ -1193,6 +1235,7 @@ mod tests {
             rendered_line_count: 1,
             has_more: false,
             incomplete: false,
+            capped_files: 0,
             regex_fallback_error: None,
             literal_fallback: false,
         };
@@ -1214,6 +1257,7 @@ mod tests {
             rendered_line_count: 600,
             has_more: true,
             incomplete: false,
+            capped_files: 0,
             regex_fallback_error: None,
             literal_fallback: false,
         };
@@ -1229,6 +1273,7 @@ mod tests {
                 rendered_line_count: 0,
                 has_more: false,
                 incomplete: false,
+                capped_files: 0,
                 regex_fallback_error: None,
                 literal_fallback: false,
             },
@@ -1247,6 +1292,7 @@ mod tests {
                 rendered_line_count: 0,
                 has_more: false,
                 incomplete: true,
+                capped_files: 0,
                 regex_fallback_error: None,
                 literal_fallback: false,
             },
@@ -1264,6 +1310,7 @@ mod tests {
                 rendered_line_count: 1,
                 has_more: false,
                 incomplete: false,
+                capped_files: 0,
                 regex_fallback_error: Some("bad regex".into()),
                 literal_fallback: false,
             },
