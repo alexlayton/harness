@@ -250,9 +250,9 @@ tools = ["read", "find", "grep", "outline"]
 ```
 
 Use the registered, namespaced names for MCP tools. Unknown or excluded names
-stop startup with an error. `bash`, `python`, `subagent`, and `codemode` cannot
-be selected. `bash` and `subagent` stay available as normal model calls when
-registered. Codemode replaces the standalone `python` tool: its definition and
+stop startup with an error. `bash`, `python`, `subagent`, `models`, and
+`codemode` cannot be selected. `bash`, `subagent`, and `models` stay available
+as normal model calls when registered. Codemode replaces the standalone `python` tool: its definition and
 prompt guidance are hidden, and calculations run directly in `codemode` without
 calling any tools. With codemode disabled, `python` remains available normally.
 Other tools not in an explicit selection also remain normal model calls.

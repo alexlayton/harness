@@ -59,31 +59,25 @@ impl Tool for ModelsTool {
         ToolSpec {
             definition: ToolDefinition {
                 name: MODELS_TOOL_NAME.to_owned(),
-                description: "List the providers and models available to subagents, or check \
-                              how a model request resolves before delegating to it. A family \
-                              name such as \"opus\" resolves to its newest version."
+                description: "List providers and models available to subagents, or resolve a \
+                              model name to the model a subagent would run on."
                     .to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "provider": {
-                            "type": "string",
-                            "description": "Only list this provider's models."
-                        },
+                        "provider": { "type": "string" },
                         "query": {
                             "type": "string",
-                            "description": "A model request as `[<provider>:]<model>` to resolve, e.g. \"opus\" or \"openrouter:deepseek\"."
+                            "description": "Model name to resolve, as `[provider:]name`."
                         }
                     },
                     "additionalProperties": false
                 }),
             },
-            prompt: ToolPrompt::new(
-                "List subagent providers and models",
-                vec![
-                    "Use models when the user names a model for subagents and you are unsure it exists or which provider serves it.",
-                ],
-            ),
+            // No guidelines: the schema says when to use it, and resolution
+            // errors carry their own "ask the user" instruction exactly when
+            // it applies, instead of costing prompt tokens on every turn.
+            prompt: ToolPrompt::new("List subagent models", Vec::<String>::new()),
         }
     }
 

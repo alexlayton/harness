@@ -213,7 +213,10 @@ impl ToolRegistry {
         {
             return Err(error("codemode already exists".into()));
         }
-        let eligible = |name: &str| !matches!(name, "bash" | "python" | "subagent" | "codemode");
+        // `models` only informs a `subagent` call, which codemode cannot
+        // make, so listing it in the catalogue would only cost tokens.
+        let eligible =
+            |name: &str| !matches!(name, "bash" | "python" | "subagent" | "models" | "codemode");
         for name in names {
             if !eligible(name) || !self.tools.iter().any(|tool| &tool.name == name) {
                 return Err(error(format!("tool is unavailable or excluded: {name}")));

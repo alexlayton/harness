@@ -220,7 +220,7 @@ impl Tool for SubagentTool {
                         },
                         "model": {
                             "type": "string",
-                            "description": "Model to run this subagent on, only when the user asked for one: `[<provider>:]<model>`. A family name such as \"opus\" or \"deepseek\" picks its newest version; an exact id is used as-is. Omit to use the default subagent model. An ambiguous name fails with the candidates: then ask the user which one they meant instead of picking one yourself."
+                            "description": "Only when the user names a model: `[provider:]name`; a family name like \"opus\" means its newest version. N subagents on a model = N calls."
                         }
                     },
                     "required": ["description", "prompt"],
@@ -233,8 +233,6 @@ impl Tool for SubagentTool {
                     "Delegated prompts must include all relevant context, paths, constraints, and the expected result.",
                     "Prefer read_only subagents for independent breadth; use workspace only for delegated commands or mutations.",
                     "Do not delegate what one or two direct calls can do or files already in your context; the parent waits while a subagent re-reads them.",
-                    "Set a subagent `model` only when the user names one; \"spin up 3 deepseeks\" means three subagent calls with model \"deepseek\" in one response.",
-                    "If a subagent model is ambiguous or unknown, ask the user which one they meant; never substitute another model.",
                 ],
             ),
         }

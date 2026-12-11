@@ -251,7 +251,8 @@ impl ModelDirectory {
                 .map(|hint| format!(" ({hint})"))
                 .unwrap_or_default();
             return Err(format!(
-                "provider `{}` is not available{hint}. Available providers: {}",
+                "provider `{}` is not available{hint}. Available providers: {}. Ask the user \
+                 how to proceed; do not substitute another provider.",
                 entry.name,
                 available_names(entries)
             ));
@@ -327,19 +328,21 @@ impl ModelDirectory {
             }),
             ModelResolution::AmbiguousModel(candidates) => Err(format!(
                 "model `{query}` is ambiguous; it matches {}. Ask the user which model they \
-                 meant, then retry with that exact `provider:model`.",
+                 meant (do not pick one yourself), then retry with that exact \
+                 `provider:model`.",
                 list_candidates(&candidates)
             )),
             ModelResolution::AmbiguousProvider(candidates) => Err(format!(
                 "model `{query}` is offered by several providers: {}. Ask the user which \
-                 provider to use, then retry with that `provider:model`. Setting \
-                 [subagents].preferred_providers in config.toml chooses automatically.",
+                 provider to use (do not pick one yourself), then retry with that \
+                 `provider:model`. [subagents].preferred_providers in config.toml \
+                 chooses automatically.",
                 list_candidates(&candidates)
             )),
             ModelResolution::NotFound => {
                 let mut message = format!(
-                    "no model matches `{query}` on {}. Use the models tool to list \
-                     available models, or ask the user which model they meant.",
+                    "no model matches `{query}` on {}. Ask the user which model they meant; \
+                     do not substitute another. The models tool lists what is available.",
                     names.join(", ")
                 );
                 for failure in failures {
