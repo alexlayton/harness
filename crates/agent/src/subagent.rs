@@ -11,11 +11,14 @@
 //!   `default_registry`, which does not include the subagent tool; there is
 //!   no code path that could register a runner inside a runner.
 //! - **Provider/model snapshot per run.** Each child takes one snapshot of
-//!   the parent's active provider/model and uses it consistently for every
-//!   request, the child-session header, and retry logging; a parent `/model`
-//!   switch retargets only future runs (`update_model`). Child usage is
-//!   persisted to the child session only, so parent `/usage` totals are not
-//!   double-counted.
+//!   its provider/model and uses it consistently for every request, the
+//!   child-session header, and retry logging. By default that is the
+//!   parent's active selection (a parent `/model` switch retargets only
+//!   future runs, via `update_model`); a delegation's `model` argument or
+//!   `[subagents].model` selects another one through
+//!   [`crate::subagent_models`], which refuses ambiguous requests. Child
+//!   usage is persisted to the child session only, so parent `/usage` totals
+//!   are not double-counted.
 //! - **Durable when possible.** With a session store available each run
 //!   creates a child session linked via `parent_session` and titled with the
 //!   task description; without one (`--no-session`) runs stay ephemeral.
@@ -28,12 +31,13 @@
 
 use crate::agent::{
     CancellationControl, DispatchCancellation, MAX_CONCURRENT_PARALLEL_TOOLS,
-    MAX_CONCURRENT_READ_ONLY_TOOLS, NoopToolDispatchHooks, execute_tool_batch_with_secrets,
-    plan_tool_batches,
+    MAX_CONCURRENT_READ_ONLY_TOOLS, NoopToolDispatchHooks, ProviderFactory,
+    execute_tool_batch_with_secrets, plan_tool_batches,
 };
 use crate::assembly::SubagentPolicy;
 use crate::prompt::subagent_system_prompt;
 use crate::secrets::{SecretMasker, mask_provider};
+use crate::subagent_models::{CurrentModel, ModelDirectory, ResolvedModel, SubagentModelSettings};
 use async_trait::async_trait;
 use compact::estimate_provider_context_tokens;
 use futures_util::stream::StreamExt;
@@ -49,8 +53,9 @@ use std::sync::RwLock;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    FileSearchIndex, SkillCatalog, SubagentMode, SubagentRunner, ToolConfig, ToolExecutionGate,
-    ToolRegistry, default_registry_with_index, read_only_registry_with_index,
+    FileSearchIndex, ModelCatalog, SkillCatalog, SubagentMode, SubagentRequest, SubagentRunner,
+    ToolConfig, ToolExecutionGate, ToolRegistry, default_registry_with_index,
+    read_only_registry_with_index,
 };
 
 /// Upper bound on the final report handed back to the parent conversation:
@@ -204,6 +209,8 @@ pub struct SubagentRunnerImpl {
     project_context: String,
     /// Resolved delegation bounds (`max_turns`; `0` disables subagents).
     config: SubagentPolicy,
+    /// Providers and models a delegation may request by name.
+    models: ModelDirectory,
     /// Store shared with the parent session (same workspace scope); `None`
     /// under `--no-session`, making runs ephemeral.
     store: Option<SessionStore>,
@@ -267,6 +274,7 @@ impl SubagentRunnerImpl {
             skills: None,
             project_context: project_context.into(),
             config,
+            models: ModelDirectory::new(SubagentModelSettings::default(), None),
             store,
             parent_session_id: Arc::new(RwLock::new(parent_session_id)),
             child_registries: [OnceLock::new(), OnceLock::new()],
@@ -310,6 +318,18 @@ impl SubagentRunnerImpl {
         state.provider = mask_provider(state.provider.clone(), secret_masker.clone());
         state.model = secret_masker.mask_text(&state.model);
         state.secret_masker = secret_masker;
+    }
+
+    /// Let delegations run on models other than the parent's. `factory`
+    /// builds the providers `settings` lists; without it only the parent's
+    /// provider can serve a requested model.
+    pub fn with_model_settings(
+        mut self,
+        settings: SubagentModelSettings,
+        factory: Option<ProviderFactory>,
+    ) -> Self {
+        self.models = ModelDirectory::new(settings, factory);
+        self
     }
 
     /// Coordinate child tool mutations with the parent and sibling registries.
@@ -454,6 +474,7 @@ impl SubagentRunnerImpl {
         &self,
         run: &SubagentRun,
         mode: SubagentMode,
+        target: Option<ResolvedModel>,
         cancel: CancellationToken,
     ) -> Result<String, String> {
         if self.config.max_turns == 0 {
@@ -468,7 +489,7 @@ impl SubagentRunnerImpl {
             .parent_session_id
             .read()
             .expect("subagent parent session lock poisoned");
-        let (provider, model, reasoning, secret_masker, context_window) = {
+        let (mut provider, mut model, reasoning, secret_masker, mut context_window) = {
             let state = self
                 .model_state
                 .read()
@@ -481,6 +502,17 @@ impl SubagentRunnerImpl {
                 state.context_window,
             )
         };
+        // A requested model replaces the parent selection; its window comes
+        // from its own catalogue entry, never from the parent's model.
+        let requested = target.is_some();
+        if let Some(target) = target {
+            context_window = target
+                .context_length
+                .or_else(|| target.provider.context_window_hint())
+                .unwrap_or(0);
+            provider = mask_provider(target.provider, secret_masker.clone());
+            model = secret_masker.mask_text(&target.model);
+        }
         let registry = self.registry(mode)?;
         let registry_snapshot = registry.snapshot();
         let provider_name = secret_masker.mask_text(provider.name());
@@ -555,7 +587,13 @@ impl SubagentRunnerImpl {
             // the tail, which is not worth failing the delegation over.
             tracing::warn!(error = %error, "subagent session sync failed");
         }
-        outcome
+        // Tell the parent which model answered: a family name may have
+        // resolved to a version or provider it did not spell out.
+        if requested {
+            outcome.map(|report| format!("[model: {provider_name}:{model}]\n{report}"))
+        } else {
+            outcome
+        }
     }
 
     /// Persist one event to the child session when both a store and a child
@@ -900,15 +938,88 @@ impl SubagentRunnerImpl {
     }
 }
 
+impl SubagentRunnerImpl {
+    /// The parent's current provider and model.
+    fn current_selection(&self) -> (Arc<dyn Provider>, String, Arc<SecretMasker>) {
+        let state = self
+            .model_state
+            .read()
+            .expect("subagent model state lock poisoned");
+        (
+            state.provider.clone(),
+            state.model.clone(),
+            state.secret_masker.clone(),
+        )
+    }
+
+    /// Resolve the delegation's model, or `[subagents].model` when it names
+    /// none. `None` keeps the parent's selection. Runs before the workspace
+    /// gate is taken, so a slow model list never blocks other mutations.
+    async fn resolve_target(
+        &self,
+        requested: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ResolvedModel>, String> {
+        let (request, configured) = match (requested, self.models.default_model()) {
+            (Some(request), _) => (request, false),
+            (None, Some(default)) => (default, true),
+            (None, None) => return Ok(None),
+        };
+        let (provider, model, secret_masker) = self.current_selection();
+        let current = CurrentModel {
+            provider: &provider,
+            model: &model,
+        };
+        let resolved = self.models.resolve(request, &current, cancel).await;
+        resolved.map(Some).map_err(|error| {
+            let error = if configured {
+                format!("[subagents].model `{request}`: {error}")
+            } else {
+                error
+            };
+            secret_masker.mask_text(&error)
+        })
+    }
+}
+
+#[async_trait]
+impl ModelCatalog for SubagentRunnerImpl {
+    async fn describe(
+        &self,
+        provider: Option<&str>,
+        query: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        let (current_provider, model, secret_masker) = self.current_selection();
+        let current = CurrentModel {
+            provider: &current_provider,
+            model: &model,
+        };
+        self.models
+            .describe(provider, query, &current, &cancel)
+            .await
+            .map(|text| secret_masker.mask_text(&text))
+            .map_err(|error| secret_masker.mask_text(&error))
+    }
+}
+
 #[async_trait]
 impl SubagentRunner for SubagentRunnerImpl {
     async fn run(
         &self,
-        description: &str,
-        prompt: &str,
-        mode: SubagentMode,
+        request: SubagentRequest<'_>,
         cancel: CancellationToken,
     ) -> Result<String, String> {
+        let SubagentRequest {
+            description,
+            prompt,
+            mode,
+            model,
+        } = request;
+        if self.config.max_turns == 0 {
+            return Err("subagents are disabled".into());
+        }
+        let target = self.resolve_target(model, &cancel).await?;
         let _workspace_permit = if mode == SubagentMode::Workspace {
             match self.execution_gate.as_ref() {
                 Some(gate) => {
@@ -936,6 +1047,7 @@ impl SubagentRunner for SubagentRunnerImpl {
                 prompt: prompt.to_owned(),
             },
             mode,
+            target,
             cancel,
         )
         .await
@@ -1015,6 +1127,20 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+
+    /// A default-model request, for tests that do not exercise selection.
+    fn request<'a>(
+        description: &'a str,
+        prompt: &'a str,
+        mode: SubagentMode,
+    ) -> SubagentRequest<'a> {
+        SubagentRequest {
+            description,
+            prompt,
+            mode,
+            model: None,
+        }
+    }
 
     type SeenRequest = (Option<String>, Vec<String>, Vec<Message>);
 
@@ -1120,9 +1246,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                "audit",
-                "go",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "go",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1152,9 +1281,12 @@ mod tests {
         let runner = runner_with(provider);
         let error = runner
             .run(
-                "audit",
-                "go",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "go",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1186,9 +1318,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                "audit",
-                "go",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "go",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1210,9 +1345,12 @@ mod tests {
         ]]));
         let error = runner_with(provider)
             .run(
-                "audit",
-                "scan the crate",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "scan the crate",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1232,9 +1370,12 @@ mod tests {
         )]]));
         let error = runner_with(provider)
             .run(
-                "audit",
-                "scan the crate",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "scan the crate",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1252,9 +1393,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                "audit",
-                "scan the crate",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit",
+                    prompt: "scan the crate",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1286,9 +1430,12 @@ mod tests {
 
         let report = runner
             .run(
-                "audit secret-value",
-                "inspect secret-value",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit secret-value",
+                    prompt: "inspect secret-value",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1309,9 +1456,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                "fix it",
-                "edit the file",
-                SubagentMode::Workspace,
+                SubagentRequest {
+                    description: "fix it",
+                    prompt: "edit the file",
+                    mode: SubagentMode::Workspace,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1536,9 +1686,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                "loop",
-                "keep exploring",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "loop",
+                    prompt: "keep exploring",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1582,9 +1735,12 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                "loop",
-                "keep exploring",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "loop",
+                    prompt: "keep exploring",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -1627,7 +1783,9 @@ mod tests {
         let runner: SubagentRunnerImpl = runner_with_hanging();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let outcome = runner.run("x", "y", SubagentMode::ReadOnly, cancel).await;
+        let outcome = runner
+            .run(request("x", "y", SubagentMode::ReadOnly), cancel)
+            .await;
         assert_eq!(outcome.unwrap_err(), "cancelled by user");
     }
 
@@ -1720,7 +1878,10 @@ mod tests {
         cancel.cancel();
 
         let result = runner
-            .run("blocked", "prompt", SubagentMode::Workspace, cancel)
+            .run(
+                request("blocked", "prompt", SubagentMode::Workspace),
+                cancel,
+            )
             .await;
 
         assert_eq!(result.unwrap_err(), "cancelled by user");
@@ -1744,7 +1905,10 @@ mod tests {
             None,
         );
         let outcome = runner
-            .run("x", "y", SubagentMode::ReadOnly, CancellationToken::new())
+            .run(
+                request("x", "y", SubagentMode::ReadOnly),
+                CancellationToken::new(),
+            )
             .await;
         assert_eq!(outcome.unwrap_err(), "subagents are disabled");
     }
@@ -1786,7 +1950,7 @@ mod tests {
             canceller.cancel();
         });
         let error = runner
-            .run("work", "go", SubagentMode::Workspace, cancel)
+            .run(request("work", "go", SubagentMode::Workspace), cancel)
             .await
             .unwrap_err();
         assert!(error.contains("cancelled"), "{error}");
@@ -1806,6 +1970,217 @@ mod tests {
         };
         assert_eq!(count(false), 2);
         assert_eq!(count(true), 2, "every call needs a result");
+    }
+
+    #[tokio::test]
+    async fn requested_models_run_on_their_resolved_provider_and_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(workspace.path()).unwrap();
+        let store = session::SessionStore::new(root.path(), workspace.clone()).unwrap();
+        let parent = Arc::new(CatalogProvider::new("parent", &["demo"], Vec::new()));
+        let other = Arc::new(CatalogProvider::new(
+            "opencode-go",
+            &["deepseek-v4", "deepseek-v3.2", "deepseek-v4-flash"],
+            vec![
+                vec![
+                    Ok(StreamEvent::TextDelta("deep report".into())),
+                    ScriptProvider::done("stop"),
+                ];
+                2
+            ],
+        ));
+        let factory: ProviderFactory = Arc::new({
+            let other = other.clone();
+            move |name: &str| match name {
+                "opencode-go" => Ok(other.clone() as Arc<dyn Provider>),
+                _ => Err(anyhow::anyhow!("unknown provider {name}")),
+            }
+        });
+        let directory: crate::ProviderDirectory = Arc::new(|| {
+            vec![crate::ProviderEntry {
+                name: "opencode-go".into(),
+                aliases: vec!["go".into()],
+                available: true,
+                setup_hint: None,
+            }]
+        });
+        let settings = SubagentModelSettings {
+            providers: Some(directory),
+            ..SubagentModelSettings::default()
+        };
+        let runner = SubagentRunnerImpl::new(
+            parent.clone(),
+            "demo",
+            workspace.clone(),
+            false,
+            "",
+            SubagentPolicy::default(),
+            Some(store.clone()),
+            None,
+        )
+        .with_model_settings(settings.clone(), Some(factory.clone()));
+        let report = runner
+            .run(
+                SubagentRequest {
+                    model: Some("deepseek"),
+                    ..request("audit", "scan it", SubagentMode::ReadOnly)
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report, "[model: opencode-go:deepseek-v4]\ndeep report");
+        assert_eq!(*other.models_requested.lock().unwrap(), ["deepseek-v4"]);
+        assert_eq!(parent.inner.calls.load(Ordering::SeqCst), 0);
+        // The child session header records what actually ran.
+        let child = store.list().unwrap().pop().expect("child session");
+        assert_eq!(child.provider.as_deref(), Some("opencode-go"));
+        assert_eq!(child.model.as_deref(), Some("deepseek-v4"));
+
+        // `[subagents].model` applies to delegations that name no model.
+        let configured = SubagentRunnerImpl::new(
+            parent.clone(),
+            "demo",
+            workspace.clone(),
+            false,
+            "",
+            SubagentPolicy::default(),
+            None,
+            None,
+        )
+        .with_model_settings(
+            SubagentModelSettings {
+                default_model: Some("go:deepseek flash".into()),
+                ..settings.clone()
+            },
+            Some(factory.clone()),
+        );
+        let report = configured
+            .run(
+                request("audit", "scan it", SubagentMode::ReadOnly),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(report.starts_with("[model: opencode-go:deepseek-v4-flash]"));
+        assert_eq!(parent.inner.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_models_fail_before_any_request_or_workspace_gate() {
+        let parent = Arc::new(CatalogProvider::new(
+            "parent",
+            &["claude-opus-5-5", "claude-sonnet-5-5"],
+            Vec::new(),
+        ));
+        let gate = ToolExecutionGate::default();
+        // Holding the gate proves resolution fails before waiting on it.
+        let _held = gate.lock().await;
+        let runner = runner_with_dyn(parent.clone())
+            .with_execution_gate(gate.clone())
+            .with_model_settings(SubagentModelSettings::default(), None);
+        let error = runner
+            .run(
+                SubagentRequest {
+                    model: Some("claude"),
+                    ..request("audit", "scan it", SubagentMode::Workspace)
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("parent:claude-opus-5-5"), "{error}");
+        assert!(error.contains("Ask the user"), "{error}");
+        assert_eq!(parent.inner.calls.load(Ordering::SeqCst), 0);
+
+        // A bad configured default names its config key.
+        let runner = runner_with_dyn(parent.clone()).with_model_settings(
+            SubagentModelSettings {
+                default_model: Some("gemini".into()),
+                ..SubagentModelSettings::default()
+            },
+            None,
+        );
+        let error = runner
+            .run(
+                request("audit", "scan it", SubagentMode::ReadOnly),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("[subagents].model `gemini`:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn models_tool_answers_through_the_runner_with_secrets_masked() {
+        let parent = Arc::new(CatalogProvider::new(
+            "parent",
+            &["claude-opus-5-5", "model-sk-secret-1"],
+            Vec::new(),
+        ));
+        let runner = runner_with_dyn(parent).with_secret_masker(Arc::new(
+            SecretMasker::new(vec![("KEY".into(), "sk-secret-1".into())]).unwrap(),
+        ));
+        let listing = runner
+            .describe(None, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(listing.contains("claude-opus-5-5"), "{listing}");
+        assert!(!listing.contains("sk-secret-1"), "{listing}");
+        let answer = runner
+            .describe(None, Some("opus"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(answer, "`opus` resolves to parent:claude-opus-5-5.");
+    }
+
+    /// A named provider with a model list that answers from a script and
+    /// records the model each request targeted.
+    struct CatalogProvider {
+        name: String,
+        models: Vec<String>,
+        inner: ScriptProvider,
+        models_requested: Mutex<Vec<String>>,
+    }
+
+    impl CatalogProvider {
+        fn new(name: &str, models: &[&str], scripts: Vec<Vec<ScriptStep>>) -> Self {
+            Self {
+                name: name.to_owned(),
+                models: models.iter().map(|id| (*id).to_owned()).collect(),
+                inner: ScriptProvider::new(scripts),
+                models_requested: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for CatalogProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
+            self.models_requested
+                .lock()
+                .unwrap()
+                .push(request.model.clone());
+            self.inner.stream(request).await
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            Ok(self
+                .models
+                .iter()
+                .map(|id| ModelInfo {
+                    id: id.clone(),
+                    name: None,
+                    context_length: None,
+                })
+                .collect())
+        }
     }
 
     #[tokio::test]
@@ -1837,9 +2212,12 @@ mod tests {
         );
         let report = runner
             .run(
-                "audit tui",
-                "scan it",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "audit tui",
+                    prompt: "scan it",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -2032,7 +2410,10 @@ mod tests {
         });
         let runner = runner_with_dyn(provider.clone());
         let report = runner
-            .run("x", "y", SubagentMode::ReadOnly, CancellationToken::new())
+            .run(
+                request("x", "y", SubagentMode::ReadOnly),
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(report, "recovered report");
@@ -2093,7 +2474,9 @@ mod tests {
                 cancel.cancel();
             }
         });
-        let outcome = runner.run("x", "y", SubagentMode::ReadOnly, cancel).await;
+        let outcome = runner
+            .run(request("x", "y", SubagentMode::ReadOnly), cancel)
+            .await;
         cancel_task.await.unwrap();
         assert_eq!(outcome.unwrap_err(), "cancelled by user");
     }
@@ -2173,9 +2556,12 @@ mod tests {
         // Child one runs on provider/model A.
         let first = runner
             .run(
-                "child one",
-                "p",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "child one",
+                    prompt: "p",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -2186,9 +2572,12 @@ mod tests {
         runner.update_model(provider_b.clone() as Arc<dyn Provider>, "model-b");
         let second = runner
             .run(
-                "child two",
-                "p",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "child two",
+                    prompt: "p",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -2249,9 +2638,12 @@ mod tests {
 
         runner
             .run(
-                "child a",
-                "p",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "child a",
+                    prompt: "p",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -2259,9 +2651,12 @@ mod tests {
         runner.update_parent_session(Some(parent_b.id()));
         runner
             .run(
-                "child b",
-                "p",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "child b",
+                    prompt: "p",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -2341,9 +2736,12 @@ mod tests {
         );
         let report = runner
             .run(
-                "durable task",
-                "read lib.rs and report",
-                SubagentMode::ReadOnly,
+                SubagentRequest {
+                    description: "durable task",
+                    prompt: "read lib.rs and report",
+                    mode: SubagentMode::ReadOnly,
+                    model: None,
+                },
                 CancellationToken::new(),
             )
             .await

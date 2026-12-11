@@ -154,6 +154,15 @@ impl ToolRegistry {
         self.register(Box::new(super::subagent::SubagentTool::new(runner)))
     }
 
+    /// Register the `models` tool with an injected catalogue. Registered
+    /// next to the subagent tool, which is the only consumer of its answers.
+    pub fn register_models(
+        &mut self,
+        catalog: std::sync::Arc<dyn super::models::ModelCatalog>,
+    ) -> Result<(), ToolRegistryError> {
+        self.register(Box::new(super::models::ModelsTool::new(catalog)))
+    }
+
     /// Whether the subagent tool is available in this registry.
     pub fn has_subagent(&self) -> bool {
         self.tools
@@ -635,12 +644,10 @@ mod tests {
     impl super::super::SubagentRunner for GatedWorkspaceRunner {
         async fn run(
             &self,
-            _: &str,
-            _: &str,
-            mode: super::super::SubagentMode,
+            request: super::super::SubagentRequest<'_>,
             _: CancellationToken,
         ) -> Result<String, String> {
-            assert_eq!(mode, super::super::SubagentMode::Workspace);
+            assert_eq!(request.mode, super::super::SubagentMode::Workspace);
             let _guard = self.gate.lock().await;
             self.entered.send(()).unwrap();
             self.release.notified().await;
