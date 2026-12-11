@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod dialects;
 pub mod error;
 pub mod http;
+pub mod model_match;
 pub mod provider;
 pub mod providers;
 pub mod retry;
@@ -30,6 +31,7 @@ fn install_ring_crypto_provider() {
 }
 
 pub use error::LlmError;
+pub use model_match::{ModelCandidate, ModelResolution, ProviderPreference, resolve_model};
 pub use provider::{EventStream, Provider, RetryCallback};
 pub use types::{
     CompletionRequest, Content, ImageData, Message, ModelInfo, ReasoningEffort, ReasoningPolicy,
