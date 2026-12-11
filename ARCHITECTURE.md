@@ -222,9 +222,20 @@ preserve dependency direction. Important invariants are:
 - Tool call IDs remain stable through scheduling, UI events, and persistence.
 - Child sessions link to their parent, but child usage is not added to parent
   totals.
+- A delegation may name a model (`[<provider>:]<model>`); `[subagents].model`
+  supplies a default. Resolution is code, not prompt: `llm::model_match`
+  turns a family name into the newest matching id, ties between providers go
+  to `preferred_providers` or else the parent's provider, and anything still
+  ambiguous fails before a request with the candidates so the parent asks
+  the user. The host injects which providers are reachable
+  (`ProviderDirectory`, local checks only) and builds them through the shared
+  `ProviderFactory`; `crates/agent/src/subagent_models.rs` caches providers
+  and model lists. The `models` tool exposes the same directory to the
+  parent only.
 
 Implementation details are in `crates/agent/src/subagent.rs`,
-`crates/tools/src/subagent.rs`, and `crates/mcp/src/`.
+`crates/agent/src/subagent_models.rs`, `crates/tools/src/subagent.rs`,
+`crates/tools/src/models.rs`, and `crates/mcp/src/`.
 
 ## Project context and skills
 
