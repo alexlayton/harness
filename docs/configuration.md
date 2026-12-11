@@ -177,7 +177,8 @@ default.
 
 ## Built-in tools
 
-`find`, `grep`, and `multigrep` search a shared, watched workspace index.
+`find`, `grep`, and `multigrep` search a shared, watched workspace index; see
+[Search tools](#search-tools) for ranking, paging, and the files they write.
 `outline` uses Tree-sitter to show declarations and line ranges in supported
 source files (Rust, Python, Swift, Go, C, C++, JavaScript, and TypeScript).
 Use `read` for the relevant lines after finding a declaration.
@@ -189,6 +190,44 @@ or host callbacks; use the dedicated file tools for files and bash for commands,
 builds, and tests. Monty runs in the Harness process and is **not** a security
 boundary or crash-isolated sandbox. No configuration is needed to enable these
 tools.
+
+## Search tools
+
+All three tools respect repository ignore rules and share one index per
+workspace, including with subagents. The index is built in the background on
+first use; a content index then speeds up `grep` on large trees.
+
+`find` matches paths fuzzily. Add space-separated constraints to narrow it:
+`*.rs` or `**/*.json` (glob), `!test` (exclude), `status:modified`,
+`status:untracked` or `status:staged` (git state), and a trailing `/` for
+directories only, for example `parser *.rs !test`. Results are ranked best
+first, and fuzzy matches scoring below 70% of the best hit are dropped; the
+footer reports how many were omitted. Recent activity can reorder results but
+does not count toward that cutoff, so an untouched file that matches as well
+as a recently edited one is still shown. Use the `path` argument to scope a search
+to a directory.
+
+`grep` and `multigrep` show at most 10 matches per file, so a few large files
+cannot hide the others; a footer names the files that hit the cap. Files with a
+definition-looking match (`fn`, `struct`, `class`, and similar) are listed
+before files that only use the symbol. `limit` is a page size: the file that
+fills the page is shown in full, so slightly more than `limit` matches can
+appear. When more files remain, the footer says `offset=N`; call again with the
+same pattern, mode and path plus that `offset` to continue. The same footer
+appears when the search time budget runs out. Offsets refer to the index at the
+time of the call, so use them straight away rather than after large file
+changes.
+
+**Frecency.** Harness keeps a small LMDB database of recently modified files
+and ranks them higher in `find`. A file is recorded when it changes on disk,
+whether the agent, your editor or another tool changed it, at most once every
+five minutes; reading a file does not record it. It lives in `$HARNESS_STATE_DIR/frecency`, or
+`~/.harness/frecency` when the state root is not overridden, and is shared by
+every Harness process and workspace. If it cannot be opened or created, Harness
+logs a warning and ranks by path alone. Delete the directory to reset it.
+`--no-session` runs never create or read it.
+Embedders using `ToolConfig` get no database unless they call
+`with_frecency_dir`.
 
 ## Codemode
 
@@ -220,8 +259,12 @@ Other tools not in an explicit selection also remain normal model calls.
 Subagents keep their existing tool sets, including standalone `python` for
 workspace children; they do not receive codemode or the parent's MCP tools.
 
-Selected tools are removed from the model-facing native tool list. The
-`codemode` description lists each one as a compact signature and first sentence
+Selected built-in tools such as `read` and `grep` stay in the model-facing
+native tool list, so one lookup needs a single direct call; they are also
+available inside codemode. Selected MCP tools are removed from the native tool
+list and reachable only through codemode, because listing their schemas on every
+request is what codemode avoids. A direct call to one returns a "available
+inside codemode only" error. The `codemode` description lists each one as a compact signature and first sentence
 (for example `read(path, offset?, limit?)`), within a small byte budget; tools
 past the budget appear by name only. Full descriptions, parameter schemas, and
 output schemas stay inside Harness and are not sent with every request. A

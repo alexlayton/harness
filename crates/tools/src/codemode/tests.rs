@@ -73,15 +73,18 @@ async fn nested_entry_point_is_rejected_outside_a_running_workflow() {
 
 #[tokio::test]
 async fn structured_dependent_calls_preserve_names_and_hold_gate_once() {
+    // The MCP-style name with dashes checks that names survive as `tools[...]`
+    // keys. `Echo` has no MCP origin, though, and codemode decides what to
+    // hide by origin rather than by name, so it stays a direct built-in tool.
     let (mut registry, calls) = registry("mcp__server__tool-with-dashes");
     let gate = Arc::new(tokio::sync::Mutex::new(()));
     registry.set_execution_gate(gate.clone());
     let snapshot = registry.snapshot();
-    assert_eq!(snapshot.definitions.len(), 1);
-    assert_eq!(snapshot.definitions[0].name, "codemode");
-    assert_eq!(snapshot.prompt_context.snippets[0].name, "codemode");
+    assert_eq!(snapshot.definitions.len(), 2);
+    let codemode = snapshot.definitions.last().unwrap();
+    assert_eq!(codemode.name, "codemode");
     assert!(
-        snapshot.definitions[0]
+        codemode
             .description
             .contains("mcp__server__tool-with-dashes")
     );
@@ -95,15 +98,16 @@ async fn structured_dependent_calls_preserve_names_and_hold_gate_once() {
         vec![json!({"class": 4}), json!({"value": 5})]
     );
     assert!(gate.try_lock().is_ok());
+    let direct = registry
+        .execute(
+            "mcp__server__tool-with-dashes",
+            json!({}),
+            CancellationToken::new(),
+        )
+        .await;
     assert!(
-        registry
-            .execute(
-                "mcp__server__tool-with-dashes",
-                json!({}),
-                CancellationToken::new()
-            )
-            .await
-            .is_error
+        !direct.is_error,
+        "tools without an MCP origin remain directly callable"
     );
 }
 
@@ -146,7 +150,7 @@ async fn python_is_replaced_only_in_the_registry_with_codemode_enabled() {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert_eq!(names, ["other", "bash", "codemode"]);
+    assert_eq!(names, ["echo", "other", "bash", "codemode"]);
     assert!(
         !codemode
             .prompt_context
@@ -440,7 +444,14 @@ fn selections_and_json_conversion_reject_unsupported_values() {
 #[tokio::test]
 async fn discovery_globals_are_lazy_host_metadata_and_keep_the_prompt_small() {
     let (registry, calls) = registry("echo");
-    let description = registry.snapshot().definitions[0].description.clone();
+    let description = registry
+        .snapshot()
+        .definitions
+        .iter()
+        .find(|tool| tool.name == "codemode")
+        .unwrap()
+        .description
+        .clone();
     // The index names the tool but never embeds its JSON schema.
     assert!(description.contains("echo(value?)"));
     assert!(!description.contains("\"type\": \"integer\""));

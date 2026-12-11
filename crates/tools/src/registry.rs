@@ -188,10 +188,12 @@ impl ToolRegistry {
         self.mcp_servers.push(info);
     }
 
-    /// Fold selected tools into one model-facing `codemode` catalogue. An
-    /// empty selection includes all tools except shell and orchestration tools.
-    /// Underlying executors stay private to this registry, preserving child
-    /// access restrictions. Configure once, after external tool discovery.
+    /// Expose selected tools as functions in one model-facing `codemode`
+    /// catalogue. An empty selection includes all tools except shell and
+    /// orchestration tools. Selected built-in tools remain direct tools too;
+    /// selected MCP tools are callable only through codemode. Underlying
+    /// executors stay private to this registry, preserving child access
+    /// restrictions. Configure once, after external tool discovery.
     pub fn enable_codemode(&mut self, names: &[String]) -> Result<(), ToolRegistryError> {
         let error = |message: String| ToolRegistryError::Codemode(message);
         if self.codemode.is_some()
@@ -276,10 +278,22 @@ impl ToolRegistry {
         self.codemode.is_some()
     }
 
-    fn hidden_by_codemode(&self, name: &str) -> bool {
+    /// Whether `name` is selected for nested calls from codemode.
+    fn in_codemode(&self, name: &str) -> bool {
         self.codemode
             .as_ref()
             .is_some_and(|mode| mode.contains(name))
+    }
+
+    /// Whether `name` is reachable only through codemode. Built-in tools stay
+    /// direct as well, so a single lookup needs no snippet; MCP tools are
+    /// folded away because hiding their schemas is what keeps requests small.
+    fn hidden_by_codemode(&self, name: &str) -> bool {
+        self.in_codemode(name)
+            && self
+                .tools
+                .iter()
+                .any(|tool| tool.name == name && tool.tool.mcp_origin().is_some())
     }
 
     fn replaced_by_codemode(&self, name: &str) -> bool {
@@ -305,7 +319,7 @@ impl ToolRegistry {
                 .codemode_active
                 .load(std::sync::atomic::Ordering::SeqCst)
                 > 0
-            && self.hidden_by_codemode(name)
+            && self.in_codemode(name)
             && let Some(tool) = self.tools.iter().find(|tool| tool.name == name)
         {
             return tool.tool.execute_structured(args, cancel).await;
@@ -684,6 +698,60 @@ mod tests {
 
     fn names(registry: &ToolRegistry) -> Vec<String> {
         registry.definitions().into_iter().map(|d| d.name).collect()
+    }
+
+    #[tokio::test]
+    async fn codemode_keeps_built_ins_direct_and_mcp_tools_codemode_only() {
+        let mut registry = ToolRegistry::new(vec![
+            Box::new(TestTool { name: "read" }),
+            Box::new(RemoteTool("mcp__srv__a")),
+        ]);
+        registry.enable_codemode(&[]).unwrap();
+        // The built-in stays a native tool next to codemode; the MCP tool is
+        // folded away so its schema does not return to every request.
+        assert_eq!(names(&registry), ["read", "codemode"]);
+        let snapshot = registry.snapshot();
+        assert!(
+            snapshot
+                .prompt_context
+                .snippets
+                .iter()
+                .any(|entry| entry.name == "read")
+        );
+        assert!(
+            !snapshot
+                .prompt_context
+                .snippets
+                .iter()
+                .any(|entry| entry.name == "mcp__srv__a")
+        );
+
+        let direct = registry
+            .execute("read", json!({}), CancellationToken::new())
+            .await;
+        assert!(!direct.is_error, "{}", direct.content);
+        let remote = registry
+            .execute("mcp__srv__a", json!({}), CancellationToken::new())
+            .await;
+        assert!(remote.is_error);
+        assert!(
+            remote.content.contains("codemode only"),
+            "{}",
+            remote.content
+        );
+
+        // Both remain callable as codemode functions.
+        let output = registry
+            .execute(
+                "codemode",
+                json!({
+                    "code": "[tools['read'](), tools['mcp__srv__a']()]",
+                    "description": "Call both"
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.content);
     }
 
     #[test]

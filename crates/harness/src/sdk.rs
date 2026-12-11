@@ -208,7 +208,12 @@ pub async fn run(prompt: String, options: RunOptions, cancel: CancellationToken)
     )?;
     let (context, tools) = tools::blocking_io(|| -> Result<_> {
         let context = project_context_for(&workspace, options.no_context_files);
-        let mut tool_config = ToolConfig::new(&workspace, config.rtk);
+        // `no_session` must not touch the state root, which holds frecency.
+        let frecency_dir = (!options.no_session)
+            .then(tools::default_frecency_dir)
+            .flatten();
+        let mut tool_config =
+            ToolConfig::new(&workspace, config.rtk).with_frecency_dir(frecency_dir);
         if let Some(skills) = options.skill_catalog(&workspace)? {
             tool_config = tool_config.with_skills(skills);
         }

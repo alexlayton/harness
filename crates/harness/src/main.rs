@@ -323,7 +323,14 @@ async fn run_application(
         bytes = context_bundle.rendered.len(),
         "project context rendered"
     );
-    let tools = default_registry(ToolConfig::new(&workspace_root, config.rtk))?;
+    // `--no-session` promises not to touch `~/.harness`, and the frecency
+    // database lives there, so ranking history is skipped for such runs.
+    let frecency_dir = needs_session_store
+        .then(tools::default_frecency_dir)
+        .flatten();
+    let tools = default_registry(
+        ToolConfig::new(&workspace_root, config.rtk).with_frecency_dir(frecency_dir),
+    )?;
     // Under `--no-session` the store is never constructed: even its first-write
     // salt bootstrap would touch `~/.harness/sessions`.
     let session_store = if needs_session_store {

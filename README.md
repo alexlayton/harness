@@ -38,7 +38,9 @@ by default; set `rtk = true` in `config.toml` to enable it.
 The `find`, `grep`, and `multigrep` tools use the [fff-search crate][fff]. They
 share one lazy, watched workspace index. The `grep` tool uses fff-search's
 ripgrep-compatible engine directly, so the model can search files without
-building a shell pipeline. For source navigation, `outline` uses Tree-sitter to
+building a shell pipeline. Results are ranked: `find` favours recently
+modified files and drops weak fuzzy matches, and `grep` lists definitions
+first and pages through large result sets. For source navigation, `outline` uses Tree-sitter to
 list declarations and their line ranges before the model reads a full file.
 
 For small calculations and data transformations, `python` runs a fresh snippet
@@ -48,7 +50,8 @@ is **not** a security sandbox for untrusted code; use the file tools for files
 and the shell for commands, builds, and tests.
 
 Opt-in **codemode** lets the model call selected built-in and MCP tools as
-Python functions inside one `codemode` request. It can use loops and conditions,
+Python functions inside one `codemode` request. Built-in tools such as `read`
+and `grep` also stay available as ordinary single calls. It can use loops and conditions,
 filter intermediate results, and return only useful data. Calls are sequential
 and each request starts with fresh state. Set `enabled = true` under
 `[codemode]` in `config.toml`; see [Codemode](docs/configuration.md#codemode)

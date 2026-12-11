@@ -24,7 +24,7 @@ pub use context_files::{
     display_path, format_context_files, load_context_files, load_context_files_with,
 };
 pub use edit::EditTool;
-pub use find::{FileSearchIndex, FindConfig, FindTool};
+pub use find::{FileSearchIndex, FindConfig, FindTool, default_frecency_dir};
 pub use grep::GrepTool;
 pub use multigrep::MultiGrepTool;
 pub use outline::OutlineTool;
@@ -205,6 +205,9 @@ pub struct ToolConfig {
     /// registries are shared by sibling subagents, so they turn this off: one
     /// child's earlier read says nothing about what another child has seen.
     pub repeat_read_notes: bool,
+    /// Where the shared search index keeps its frecency database; `None`
+    /// (the default) keeps ranking purely path-based and writes nothing.
+    pub frecency_dir: Option<PathBuf>,
 }
 
 impl ToolConfig {
@@ -214,7 +217,15 @@ impl ToolConfig {
             rtk,
             skills: None,
             repeat_read_notes: true,
+            frecency_dir: None,
         }
+    }
+
+    /// Persist recently-modified-file ranking for `find` in `dir` (see
+    /// [`default_frecency_dir`]).
+    pub fn with_frecency_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.frecency_dir = dir;
+        self
     }
 
     /// Stop `read` from annotating repeat reads (used for shared child registries).
@@ -257,8 +268,14 @@ pub enum ToolInitError {
 pub fn default_registry(config: ToolConfig) -> Result<ToolRegistry, ToolInitError> {
     let workspace_root = resolve_registry_workspace(&config.cwd)?;
     let index = Arc::new(
-        FileSearchIndex::new(&workspace_root)
-            .map_err(|error| ToolInitError::Find(error.to_string()))?,
+        FileSearchIndex::new_with_config(
+            &workspace_root,
+            FindConfig {
+                frecency_dir: config.frecency_dir.clone(),
+                ..FindConfig::default()
+            },
+        )
+        .map_err(|error| ToolInitError::Find(error.to_string()))?,
     );
     default_registry_with_index(config, index)
 }
@@ -329,8 +346,14 @@ pub fn default_registry_with_index(
 pub fn read_only_registry(config: ToolConfig) -> Result<ToolRegistry, ToolInitError> {
     let workspace_root = resolve_registry_workspace(&config.cwd)?;
     let index = Arc::new(
-        FileSearchIndex::new(&workspace_root)
-            .map_err(|error| ToolInitError::Find(error.to_string()))?,
+        FileSearchIndex::new_with_config(
+            &workspace_root,
+            FindConfig {
+                frecency_dir: config.frecency_dir.clone(),
+                ..FindConfig::default()
+            },
+        )
+        .map_err(|error| ToolInitError::Find(error.to_string()))?,
     );
     read_only_registry_with_index(config, index)
 }
