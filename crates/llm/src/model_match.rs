@@ -10,10 +10,13 @@
 //!   *name* tokens and *version* numbers (`claude-opus-5-5` is names
 //!   `[claude, opus]`, version `[5, 5]`; a `v` before a number and a number
 //!   glued to letters, as in `deepseek-v4` or `kimi-k2`, are versions too);
-//! - dated snapshots (`-20251101`, `-2024-08-06`, `-2507`) are recognized and
-//!   only used when a line has no undated alias;
-//! - a *line* is the id with its version numbers replaced by `#`, so
-//!   `gpt-5.5` and `gpt-5` share a line while `gpt-5.5-mini` does not.
+//! - dates and build tags (`-20251101`, `-2024-08-06`, `-2507`, `-05-06`,
+//!   `-001`) are recognized: at equal versions an undated alias beats a
+//!   snapshot and a later snapshot beats an earlier one, but a snapshot of a
+//!   newer version still wins;
+//! - a *line* is the set of name tokens plus whether a version follows, so
+//!   `gpt-5.5` and `gpt-5` share a line (as do `claude-3-5-sonnet` and
+//!   `claude-sonnet-4-5`) while `gpt-5.5-mini` does not.
 //!
 //! A request matches a model when every requested name token is one of the
 //! model's name tokens and any requested version is a prefix of the model's
@@ -26,7 +29,9 @@
 //! than one provider, [`ProviderPreference`] picks one or the result is
 //! ambiguous between providers.
 //!
-//! An id typed exactly is honored as-is and never upgraded.
+//! An id typed exactly is never upgraded to a newer version, but other
+//! providers serving the same model under their own spelling still compete
+//! for it, so a provider-specific id cannot bypass the provider tie-break.
 
 use crate::ModelInfo;
 use std::cmp::Ordering;
@@ -104,7 +109,7 @@ pub fn resolve_model(
     }
     let exact = exact_matches(query, catalogs);
     if !exact.is_empty() {
-        return choose_provider(exact, preference);
+        return choose_provider(with_equivalents(exact, catalogs), preference);
     }
     let wanted = ParsedId::parse(query);
     if wanted.names.is_empty() && wanted.version.is_empty() {
@@ -128,16 +133,6 @@ pub fn resolve_model(
     if matches.is_empty() {
         return ModelResolution::NotFound;
     }
-    // Snapshots only stand in for a line that has no undated alias.
-    let undated_lines: Vec<&str> = matches
-        .iter()
-        .filter(|(_, parsed)| !parsed.snapshot)
-        .map(|(_, parsed)| parsed.line.as_str())
-        .collect();
-    let matches: Vec<&(ModelCandidate, ParsedId)> = matches
-        .iter()
-        .filter(|(_, parsed)| !parsed.snapshot || !undated_lines.contains(&parsed.line.as_str()))
-        .collect();
     let fewest = matches
         .iter()
         .map(|(_, parsed)| parsed.names.len())
@@ -186,35 +181,42 @@ pub fn resolve_model(
             return ModelResolution::AmbiguousModel(candidates);
         }
     }
-    let mut providers: Vec<&str> = best
-        .iter()
-        .map(|candidate| candidate.provider.as_str())
-        .collect();
-    providers.dedup();
-    if providers.len() < best.len() {
-        // One provider offers two distinct ids of the same newest version
-        // (for example a dated snapshot pair); they are different models.
-        return ModelResolution::AmbiguousModel(best);
-    }
     choose_provider(best, preference)
 }
 
-/// Every candidate in `line` at that line's newest version, in catalogue
-/// order (one per provider unless a provider duplicates the version).
-fn newest_in_line(matches: &[&(ModelCandidate, ParsedId)], line: &str) -> Vec<ModelCandidate> {
-    let in_line = || matches.iter().filter(|(_, parsed)| parsed.line == line);
-    let Some(newest) = in_line()
+/// The newest model of `line`, one per provider, in catalogue order. At the
+/// newest version a provider's undated alias beats its snapshots, and a
+/// later snapshot beats an earlier one.
+fn newest_in_line(matches: &[(ModelCandidate, ParsedId)], line: &str) -> Vec<ModelCandidate> {
+    let in_line: Vec<&(ModelCandidate, ParsedId)> = matches
+        .iter()
+        .filter(|(_, parsed)| parsed.line == line)
+        .collect();
+    let Some(newest) = in_line
+        .iter()
         .map(|(_, parsed)| &parsed.version)
         .max_by(|a, b| compare_versions(a, b))
     else {
         return Vec::new();
     };
-    let mut out: Vec<ModelCandidate> = in_line()
+    let mut best: Vec<&(ModelCandidate, ParsedId)> = Vec::new();
+    for entry in in_line
+        .iter()
+        .copied()
         .filter(|(_, parsed)| compare_versions(&parsed.version, newest) == Ordering::Equal)
+    {
+        match best
+            .iter_mut()
+            .find(|kept| kept.0.provider == entry.0.provider)
+        {
+            Some(kept) if entry.1.fresher_than(&kept.1) => *kept = entry,
+            Some(_) => {}
+            None => best.push(entry),
+        }
+    }
+    best.into_iter()
         .map(|(candidate, _)| candidate.clone())
-        .collect();
-    out.dedup_by(|a, b| a.provider == b.provider && a.model.id == b.model.id);
-    out
+        .collect()
 }
 
 fn exact_matches(query: &str, catalogs: &[(String, Vec<ModelInfo>)]) -> Vec<ModelCandidate> {
@@ -229,6 +231,44 @@ fn exact_matches(query: &str, catalogs: &[(String, Vec<ModelInfo>)]) -> Vec<Mode
         .map(|(provider, model)| ModelCandidate {
             provider: provider.clone(),
             model: model.clone(),
+        })
+        .collect()
+}
+
+/// An exact id names one model, but other providers may spell that model
+/// differently (`claude-opus-4-5` against `claude-opus-4.5`). They compete
+/// for it too, so typing a provider-specific spelling cannot bypass the
+/// provider tie-break. A dated snapshot is pinned and has no equivalents.
+fn with_equivalents(
+    exact: Vec<ModelCandidate>,
+    catalogs: &[(String, Vec<ModelInfo>)],
+) -> Vec<ModelCandidate> {
+    let parsed = ParsedId::parse(&exact[0].model.id);
+    if parsed.snapshot() {
+        return exact;
+    }
+    catalogs
+        .iter()
+        .filter_map(|(provider, models)| {
+            exact
+                .iter()
+                .find(|candidate| &candidate.provider == provider)
+                .cloned()
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|model| {
+                            let other = ParsedId::parse(&model.id);
+                            !other.snapshot()
+                                && other.line == parsed.line
+                                && compare_versions(&other.version, &parsed.version)
+                                    == Ordering::Equal
+                        })
+                        .map(|model| ModelCandidate {
+                            provider: provider.clone(),
+                            model: model.clone(),
+                        })
+                })
         })
         .collect()
 }
@@ -268,10 +308,13 @@ fn compare_versions(a: &[u64], b: &[u64]) -> Ordering {
 struct ParsedId {
     names: Vec<String>,
     version: Vec<u64>,
-    /// Names with each run of version numbers replaced by `#`.
+    /// The sorted names, plus `#` when there is a version. Position does
+    /// not matter, so `claude-3-5-sonnet` and `claude-sonnet-4-5` share a
+    /// line.
     line: String,
-    /// Whether the id carries a release date.
-    snapshot: bool,
+    /// Release date or build tag parts (`20251101`, `2024-08-06`, `-001`);
+    /// empty for an undated alias.
+    stamp: Vec<u64>,
 }
 
 impl ParsedId {
@@ -279,30 +322,29 @@ impl ParsedId {
         let lower = raw.to_ascii_lowercase();
         let mut names = Vec::new();
         let mut version = Vec::new();
-        let mut line: Vec<String> = Vec::new();
-        let mut snapshot = false;
-        // A date's month/day parts follow its year; they are not a version.
+        let mut stamp = Vec::new();
+        // Month and day parts follow a date's first part; they are not a
+        // version.
         let mut in_date = false;
-        fn push_number(value: u64, line: &mut Vec<String>, version: &mut Vec<u64>) {
-            version.push(value);
-            if line.last().is_none_or(|last| last != "#") {
-                line.push("#".to_owned());
-            }
-        }
         for segment in strip_vendor(&lower)
             .split(|character: char| !character.is_ascii_alphanumeric())
             .filter(|segment| !segment.is_empty())
         {
             let digits = segment.bytes().all(|byte| byte.is_ascii_digit());
             if digits {
-                if segment.len() >= 4 {
-                    snapshot = true;
+                let value = segment.parse().unwrap_or(u64::MAX);
+                // Four or more digits is a date (`20251101`, `2507`); a
+                // zero-padded number is a date part or build tag (`05`,
+                // `001`). Versions are short and unpadded.
+                let dated = segment.len() >= 4
+                    || (segment.len() >= 2 && segment.starts_with('0'))
+                    || (in_date && segment.len() == 2);
+                if dated {
+                    stamp.push(value);
                     in_date = true;
-                } else if in_date && segment.len() == 2 {
-                    // Month or day of a `YYYY-MM-DD` date.
-                } else if let Ok(value) = segment.parse() {
+                } else {
+                    version.push(value);
                     in_date = false;
-                    push_number(value, &mut line, &mut version);
                 }
                 continue;
             }
@@ -311,30 +353,47 @@ impl ParsedId {
             let split = segment
                 .find(|character: char| character.is_ascii_digit())
                 .filter(|&index| {
-                    index > 0 && segment[index..].bytes().all(|byte| byte.is_ascii_digit())
+                    let number = &segment[index..];
+                    index > 0
+                        && number.len() < 4
+                        && !(number.len() > 1 && number.starts_with('0'))
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
                 });
             match split {
-                Some(index) if segment[index..].len() < 4 => {
+                Some(index) => {
                     let (letters, number) = segment.split_at(index);
                     if letters != "v" {
                         names.push(letters.to_owned());
-                        line.push(letters.to_owned());
                     }
-                    if let Ok(value) = number.parse() {
-                        push_number(value, &mut line, &mut version);
-                    }
+                    version.push(number.parse().unwrap_or(u64::MAX));
                 }
-                _ => {
-                    names.push(segment.to_owned());
-                    line.push(segment.to_owned());
-                }
+                None => names.push(segment.to_owned()),
             }
+        }
+        let mut line = names.clone();
+        line.sort_unstable();
+        if !version.is_empty() {
+            line.push("#".to_owned());
         }
         Self {
             names,
             version,
             line: line.join("-"),
-            snapshot,
+            stamp,
+        }
+    }
+
+    fn snapshot(&self) -> bool {
+        !self.stamp.is_empty()
+    }
+
+    /// At equal versions: an undated alias beats a snapshot (it tracks the
+    /// newest one), and a later snapshot beats an earlier one.
+    fn fresher_than(&self, other: &ParsedId) -> bool {
+        match (self.snapshot(), other.snapshot()) {
+            (false, true) => true,
+            (true, true) => compare_versions(&self.stamp, &other.stamp) == Ordering::Greater,
+            _ => false,
         }
     }
 
@@ -399,13 +458,13 @@ mod tests {
         assert_eq!(parsed.names, ["claude", "opus"]);
         assert_eq!(parsed.version, [5, 5]);
         assert_eq!(parsed.line, "claude-opus-#");
-        assert!(!parsed.snapshot);
+        assert!(!parsed.snapshot());
         assert_eq!(ParsedId::parse("claude-opus-5-5").line, parsed.line);
 
         let deepseek = ParsedId::parse("deepseek/deepseek-v4-flash");
         assert_eq!(deepseek.names, ["deepseek", "flash"]);
         assert_eq!(deepseek.version, [4]);
-        assert_eq!(deepseek.line, "deepseek-#-flash");
+        assert_eq!(deepseek.line, "deepseek-flash-#");
 
         let kimi = ParsedId::parse("moonshotai/kimi-k2.5");
         assert_eq!(kimi.names, ["kimi", "k"]);
@@ -414,12 +473,172 @@ mod tests {
         let dated = ParsedId::parse("gpt-4o-2024-08-06");
         assert_eq!(dated.names, ["gpt", "4o"]);
         assert!(dated.version.is_empty());
-        assert!(dated.snapshot);
+        assert_eq!(dated.stamp, [2024, 8, 6]);
         assert_eq!(dated.line, ParsedId::parse("gpt-4o").line);
 
         let compact_date = ParsedId::parse("claude-opus-4-5-20251101");
         assert_eq!(compact_date.version, [4, 5]);
-        assert!(compact_date.snapshot);
+        assert!(compact_date.snapshot());
+
+        // Version position does not split a family into two lines.
+        let old_style = ParsedId::parse("claude-3-5-sonnet-20241022");
+        assert_eq!(old_style.version, [3, 5]);
+        assert_eq!(old_style.line, ParsedId::parse("claude-sonnet-4-5").line);
+
+        // Zero-padded parts are dates or build tags, never versions.
+        for id in [
+            "gemini-2.5-pro-preview-05-06",
+            "google/gemini-2.5-flash-preview-09-2025",
+        ] {
+            let parsed = ParsedId::parse(id);
+            assert_eq!(parsed.version, [2, 5], "{id}");
+            assert!(parsed.snapshot(), "{id}");
+        }
+        let build = ParsedId::parse("gemini-2.0-flash-001");
+        assert_eq!(build.version, [2, 0]);
+        assert_eq!(build.stamp, [1]);
+    }
+
+    #[test]
+    fn a_newer_snapshot_beats_an_older_alias() {
+        let catalogs = catalogs(&[("p", &["claude-opus-4-1", "claude-opus-4-5-20251101"])]);
+        assert_eq!(
+            resolved(resolve_model(
+                "opus",
+                &catalogs,
+                ProviderPreference::default()
+            )),
+            "p:claude-opus-4-5-20251101"
+        );
+        // Among snapshots of one version, the latest; an alias beats both.
+        let dated = self::catalogs(&[("p", &["kimi-k2-0711", "kimi-k2-0905"])]);
+        assert_eq!(
+            resolved(resolve_model("kimi", &dated, ProviderPreference::default())),
+            "p:kimi-k2-0905"
+        );
+        let aliased = self::catalogs(&[(
+            "p",
+            &[
+                "claude-opus-4-5-20251101",
+                "claude-opus-4-5",
+                "claude-opus-4-5-20250101",
+            ],
+        )]);
+        assert_eq!(
+            resolved(resolve_model(
+                "opus",
+                &aliased,
+                ProviderPreference::default()
+            )),
+            "p:claude-opus-4-5"
+        );
+    }
+
+    #[test]
+    fn a_provider_listing_only_snapshots_still_competes() {
+        let catalogs = catalogs(&[
+            ("anthropic", &["claude-opus-4-5-20251101"]),
+            ("github-copilot", &["claude-opus-4.5"]),
+        ]);
+        let preferred = ["anthropic".to_owned()];
+        assert_eq!(
+            resolved(resolve_model(
+                "opus",
+                &catalogs,
+                ProviderPreference {
+                    preferred: &preferred,
+                    current: Some("github-copilot"),
+                },
+            )),
+            "anthropic:claude-opus-4-5-20251101"
+        );
+        assert!(matches!(
+            resolve_model("opus", &catalogs, ProviderPreference::default()),
+            ModelResolution::AmbiguousProvider(_)
+        ));
+    }
+
+    #[test]
+    fn old_and_new_naming_schemes_are_one_family() {
+        let catalogs = catalogs(&[(
+            "openrouter",
+            &[
+                "anthropic/claude-3-5-sonnet-20241022",
+                "anthropic/claude-3.5-sonnet",
+                "anthropic/claude-sonnet-4.5",
+            ],
+        )]);
+        assert_eq!(
+            resolved(resolve_model(
+                "sonnet",
+                &catalogs,
+                ProviderPreference::default()
+            )),
+            "openrouter:anthropic/claude-sonnet-4.5"
+        );
+        let gemini = self::catalogs(&[(
+            "p",
+            &[
+                "gemini-2.5-pro",
+                "gemini-2.5-pro-preview-05-06",
+                "gemini-2.0-flash-001",
+            ],
+        )]);
+        assert_eq!(
+            resolved(resolve_model(
+                "gemini pro",
+                &gemini,
+                ProviderPreference::default()
+            )),
+            "p:gemini-2.5-pro"
+        );
+    }
+
+    #[test]
+    fn exact_ids_compete_with_the_same_model_on_other_providers() {
+        let catalogs = catalogs(&[
+            (
+                "anthropic-claude",
+                &["claude-opus-4-5", "claude-opus-4-5-20251101"],
+            ),
+            ("github-copilot", &["claude-opus-4.5", "claude-opus-4.1"]),
+        ]);
+        // The parent's provider serves the same model under its own id.
+        assert_eq!(
+            resolved(resolve_model(
+                "claude-opus-4-5",
+                &catalogs,
+                ProviderPreference {
+                    preferred: &[],
+                    current: Some("github-copilot"),
+                },
+            )),
+            "github-copilot:claude-opus-4.5"
+        );
+        let ModelResolution::AmbiguousProvider(candidates) =
+            resolve_model("claude-opus-4-5", &catalogs, ProviderPreference::default())
+        else {
+            panic!("expected provider ambiguity");
+        };
+        assert_eq!(
+            ids(&candidates),
+            [
+                "anthropic-claude:claude-opus-4-5",
+                "github-copilot:claude-opus-4.5",
+            ]
+        );
+        // A dated snapshot is pinned to the provider that lists it.
+        assert_eq!(
+            resolved(resolve_model(
+                "claude-opus-4-5-20251101",
+                &catalogs,
+                ProviderPreference {
+                    preferred: &[],
+                    current: Some("github-copilot"),
+                },
+            )),
+            "anthropic-claude:claude-opus-4-5-20251101"
+        );
     }
 
     #[test]
@@ -707,11 +926,23 @@ mod tests {
             )),
             "openrouter:openai/gpt-5.5"
         );
+        // A vendor-prefixed id still competes with the same model elsewhere.
+        assert!(matches!(
+            resolve_model(
+                "anthropic/claude-opus-5",
+                &shared_opus(),
+                ProviderPreference::default()
+            ),
+            ModelResolution::AmbiguousProvider(_)
+        ));
         assert_eq!(
             resolved(resolve_model(
                 "anthropic/claude-opus-5",
                 &shared_opus(),
-                ProviderPreference::default()
+                ProviderPreference {
+                    preferred: &[],
+                    current: Some("openrouter"),
+                },
             )),
             "openrouter:anthropic/claude-opus-5"
         );
