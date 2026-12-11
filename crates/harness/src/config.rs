@@ -1578,9 +1578,9 @@ pub struct Config {
 
 impl Config {
     /// Settings that differ from `running` but cannot change without a
-    /// restart. Only `rtk` remains: it is baked into the `bash` tool when the
-    /// registry is built. `/reload` reports it instead of silently ignoring an
-    /// edit.
+    /// restart: `rtk`, which is baked into the `bash` tool when the registry
+    /// is built, and `[subagents]`, which configures the subagent runner at
+    /// assembly. `/reload` reports them instead of silently ignoring an edit.
     pub fn restart_required(&self, running: &Config) -> Vec<&'static str> {
         let mut changed = Vec::new();
         if self.rtk != running.rtk {

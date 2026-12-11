@@ -12,6 +12,7 @@
 //! of guessing.
 
 use crate::agent::ProviderFactory;
+use crate::secrets::SecretMasker;
 use futures_util::future::join_all;
 use llm::{ModelCandidate, ModelInfo, ModelResolution, Provider, ProviderPreference};
 use std::collections::HashMap;
@@ -24,10 +25,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Bound for one provider's model-list request.
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a failed model list is remembered. Without it a fan-out
-/// against an unreachable provider would retry once per waiting delegation,
-/// each waiting out its own timeout in turn.
+/// How long a failed (or models.dev stand-in) model list is kept. Without
+/// it a fan-out against an unreachable provider would retry once per
+/// waiting delegation, each waiting out its own timeout in turn.
 const FAILED_LIST_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long a live model list is kept, so new releases and entitlement
+/// changes show up in a long session.
+const LIST_REFRESH_AFTER: Duration = Duration::from_secs(15 * 60);
 /// Models listed per provider in an all-provider overview.
 const OVERVIEW_MODELS_PER_PROVIDER: usize = 60;
 /// Models listed for a single requested provider.
@@ -90,6 +94,8 @@ impl fmt::Debug for SubagentModelSettings {
 pub(crate) struct CurrentModel<'a> {
     pub provider: &'a Arc<dyn Provider>,
     pub model: &'a str,
+    /// Masks provider errors and requests before they reach the log.
+    pub secret_masker: &'a Arc<SecretMasker>,
 }
 
 impl CurrentModel<'_> {
@@ -114,12 +120,12 @@ pub(crate) struct ModelDirectory {
     /// one HTTP client and credential handle.
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
     /// One cell per provider: concurrent first lookups (a fan-out of
-    /// several delegations) share a single list request. A failure is kept
-    /// for [`FAILED_LIST_RETRY_AFTER`], then the cell is replaced.
+    /// several delegations) share a single list request. Once a result
+    /// expires the cell is replaced and the next lookup fetches again.
     catalogs: Mutex<HashMap<String, CatalogCell>>,
 }
 
-/// When a list was fetched, and its result.
+/// When a list result expires, and the result.
 type CatalogCell = Arc<OnceCell<(Instant, Result<Vec<ModelInfo>, String>)>>;
 
 impl ModelDirectory {
@@ -163,6 +169,7 @@ impl ModelDirectory {
             for entry in &mut entries {
                 if !entry.is_named(current.name()) {
                     entry.available = false;
+                    entry.setup_hint = Some("this host cannot switch providers".to_owned());
                 }
             }
         }
@@ -214,8 +221,8 @@ impl ModelDirectory {
         let cell = {
             let mut catalogs = self.catalogs.lock().expect("catalog cache poisoned");
             let cell = catalogs.entry(name.to_owned()).or_default();
-            if let Some((fetched, Err(_))) = cell.get()
-                && fetched.elapsed() >= FAILED_LIST_RETRY_AFTER
+            if let Some((expires, _)) = cell.get()
+                && Instant::now() >= *expires
             {
                 *cell = CatalogCell::default();
             }
@@ -226,9 +233,15 @@ impl ModelDirectory {
         // initializer: one cancelled delegation must neither record a
         // failure for its siblings nor stop their lookup (dropping this
         // future hands initialization to the next waiter).
-        let fetch = cell.get_or_init(|| async {
-            let result = Self::fetch_catalog(name, provider).await;
-            (Instant::now(), result)
+        let masker = current.secret_masker.clone();
+        let fetch = cell.get_or_init(|| async move {
+            let (result, live) = Self::fetch_catalog(name, provider, &masker).await;
+            let keep = if live {
+                LIST_REFRESH_AFTER
+            } else {
+                FAILED_LIST_RETRY_AFTER
+            };
+            (Instant::now() + keep, result)
         });
         tokio::select! {
             biased;
@@ -238,13 +251,15 @@ impl ModelDirectory {
     }
 
     /// One bounded list request, falling back to the models.dev catalogue.
+    /// The flag says whether the result came from the provider itself.
     async fn fetch_catalog(
         name: &str,
         provider: Arc<dyn Provider>,
-    ) -> Result<Vec<ModelInfo>, String> {
+        masker: &SecretMasker,
+    ) -> (Result<Vec<ModelInfo>, String>, bool) {
         let listed = tokio::time::timeout(MODEL_LIST_TIMEOUT, provider.list_models()).await;
         let error = match listed {
-            Ok(Ok(models)) if !models.is_empty() => return Ok(models),
+            Ok(Ok(models)) if !models.is_empty() => return (Ok(models), true),
             Ok(Ok(_)) => "the provider listed no models".to_owned(),
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the model list request timed out".to_owned(),
@@ -257,11 +272,12 @@ impl ModelDirectory {
                 context_length: model.context_length,
             })
             .collect();
+        let error = masker.mask_text(&error);
         if fallback.is_empty() {
-            Err(format!("could not list {name} models: {error}"))
+            (Err(format!("could not list {name} models: {error}")), false)
         } else {
             tracing::warn!(provider = %name, %error, "using cached catalogue for subagent models");
-            Ok(fallback)
+            (Ok(fallback), false)
         }
     }
 
@@ -340,7 +356,11 @@ impl ModelDirectory {
         if let Some(name) = &provider
             && catalogs.is_empty()
         {
-            tracing::warn!(provider = %name, model = %query, "using an unlisted subagent model");
+            tracing::warn!(
+                provider = %name,
+                model = %current.secret_masker.mask_text(query),
+                "using an unlisted subagent model"
+            );
             return Ok(ResolvedModel {
                 provider: self.provider(name, current)?,
                 model: query.to_owned(),
@@ -413,9 +433,24 @@ impl ModelDirectory {
         current: &CurrentModel<'_>,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
+        let entries = self.entries(current);
+        let named = match provider {
+            Some(name) => Some(
+                entries
+                    .iter()
+                    .find(|entry| entry.is_named(name))
+                    .ok_or_else(|| {
+                        format!(
+                            "unknown provider `{name}`. Available providers: {}",
+                            available_names(&entries)
+                        )
+                    })?,
+            ),
+            None => None,
+        };
         if let Some(query) = query {
-            let request = match provider {
-                Some(provider) => format!("{provider}:{query}"),
+            let request = match named {
+                Some(entry) => format!("{}:{query}", entry.name),
                 None => query.to_owned(),
             };
             return Ok(match self.resolve(&request, current, cancel).await {
@@ -433,20 +468,8 @@ impl ModelDirectory {
                 Err(message) => message,
             });
         }
-        let entries = self.entries(current);
-        let selected: Vec<&ProviderEntry> = match provider {
-            Some(name) => {
-                let entry = entries
-                    .iter()
-                    .find(|entry| entry.is_named(name))
-                    .ok_or_else(|| {
-                        format!(
-                            "unknown provider `{name}`. Available providers: {}",
-                            available_names(&entries)
-                        )
-                    })?;
-                vec![entry]
-            }
+        let selected: Vec<&ProviderEntry> = match named {
+            Some(entry) => vec![entry],
             None => entries.iter().collect(),
         };
         let limit = if provider.is_some() {
@@ -638,6 +661,7 @@ mod tests {
     struct Fixture {
         directory: ModelDirectory,
         current: Arc<dyn Provider>,
+        masker: Arc<SecretMasker>,
         /// Provider names the factory was asked to build.
         built: Arc<Mutex<Vec<String>>>,
     }
@@ -683,6 +707,7 @@ mod tests {
                 Some(factory),
             ),
             current,
+            masker: Arc::new(SecretMasker::default()),
             built,
         }
     }
@@ -692,6 +717,7 @@ mod tests {
             CurrentModel {
                 provider: &self.current,
                 model: "gpt-5.4",
+                secret_masker: &self.masker,
             }
         }
 
@@ -835,6 +861,60 @@ mod tests {
         assert_eq!(failing.lists.load(Ordering::SeqCst), 2, "then retried");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn live_lists_refresh_after_a_while() {
+        let listed = ListedProvider::new("custom", &["m-1"]);
+        let directory = single_provider_directory(listed.clone());
+        let fixture = fixture(&[], None);
+        let current = fixture.current();
+        let cancel = CancellationToken::new();
+        directory
+            .resolve("custom:m", &current, &cancel)
+            .await
+            .unwrap();
+        tokio::time::advance(FAILED_LIST_RETRY_AFTER).await;
+        directory
+            .resolve("custom:m", &current, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(listed.lists.load(Ordering::SeqCst), 1, "still fresh");
+        tokio::time::advance(LIST_REFRESH_AFTER).await;
+        directory
+            .resolve("custom:m", &current, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(listed.lists.load(Ordering::SeqCst), 2, "refreshed");
+    }
+
+    #[tokio::test]
+    async fn describe_rejects_unknown_providers_and_explains_missing_switching() {
+        let fixture = fixture(&[], None);
+        let cancel = CancellationToken::new();
+        for query in [None, Some("opus")] {
+            let error = fixture
+                .directory
+                .describe(Some("nope"), query, &fixture.current(), &cancel)
+                .await
+                .unwrap_err();
+            assert!(error.contains("unknown provider `nope`"), "{error}");
+        }
+        let without_factory = ModelDirectory::new(
+            SubagentModelSettings {
+                providers: Some(Arc::new(|| vec![entry("opencode-go", true)])),
+                ..SubagentModelSettings::default()
+            },
+            None,
+        );
+        let listing = without_factory
+            .describe(None, None, &fixture.current(), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            listing.contains("opencode-go (this host cannot switch providers)"),
+            "{listing}"
+        );
+    }
+
     #[tokio::test]
     async fn a_fan_out_against_a_failing_provider_lists_once() {
         let failing = ListedProvider::failing("custom");
@@ -910,9 +990,11 @@ mod tests {
         let current: Arc<dyn Provider> =
             ListedProvider::new("github-copilot", &["claude-opus-5.5", "gpt-5.4"]);
         let directory = ModelDirectory::new(SubagentModelSettings::default(), None);
+        let masker = Arc::new(SecretMasker::default());
         let current = CurrentModel {
             provider: &current,
             model: "gpt-5.4",
+            secret_masker: &masker,
         };
         let resolved = directory
             .resolve("opus", &current, &CancellationToken::new())

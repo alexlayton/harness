@@ -548,7 +548,9 @@ machine can reach (an API key in the environment, a stored login, or a
 resolves:
 
 - A family name picks its newest version: `opus` is the newest Opus, `opus 4`
-  the newest 4.x. An exact id, such as `claude-opus-4-5`, is used as written.
+  the newest 4.x. An exact id, such as `claude-opus-4-5`, is never upgraded,
+  but other providers offering the same model under their own spelling still
+  compete for it. A dated snapshot id stays on the provider that lists it.
 - The plainest matching line wins: `gpt` means `gpt-5.5`, not `gpt-5.5-mini`.
   When a variant is newer than the plain line, or several lines match
   equally (`claude`), the request is ambiguous.
@@ -556,7 +558,8 @@ resolves:
   `claude:` and `codex:` work.
 - When several providers offer the newest match, the first one listed in
   `preferred_providers` wins. If that list is empty, the parent's provider
-  wins.
+  wins. If neither applies (the list names none of them, or the parent's
+  provider does not offer the model), the agent asks you.
 
 An ambiguous request fails before any request is sent. The error lists the
 candidates, and the agent asks you which one to use instead of choosing for

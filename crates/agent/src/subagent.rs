@@ -966,6 +966,7 @@ impl SubagentRunnerImpl {
         let current = CurrentModel {
             provider: &provider,
             model: &model,
+            secret_masker: &secret_masker,
         };
         let resolved = self.models.resolve(request, &current, cancel).await;
         resolved.map(Some).map_err(|error| {
@@ -991,6 +992,7 @@ impl ModelCatalog for SubagentRunnerImpl {
         let current = CurrentModel {
             provider: &current_provider,
             model: &model,
+            secret_masker: &secret_masker,
         };
         self.models
             .describe(provider, query, &current, &cancel)
