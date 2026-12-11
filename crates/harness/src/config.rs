@@ -2032,7 +2032,7 @@ fn builtin_setup_hint(provider: ProviderArg) -> String {
 
 /// The providers subagents may use: every built-in with its aliases and
 /// local availability, plus each `[providers.<name>]` endpoint, which is
-/// always considered reachable because its key is optional.
+/// reachable when the environment variables it names are set.
 pub fn provider_directory(custom_providers: CustomProviders) -> agent::ProviderDirectory {
     provider_directory_with(custom_providers, || {
         let store = auth::AuthStore::default();
@@ -2072,11 +2072,15 @@ where
                     setup_hint: (!available).then(|| builtin_setup_hint(provider)),
                 }
             })
-            .chain(custom_providers.keys().map(|name| agent::ProviderEntry {
-                name: name.clone(),
-                aliases: Vec::new(),
-                available: true,
-                setup_hint: None,
+            .chain(custom_providers.iter().map(|(name, config)| {
+                let missing = config.missing_env_vars();
+                agent::ProviderEntry {
+                    name: name.clone(),
+                    aliases: Vec::new(),
+                    available: missing.is_empty(),
+                    setup_hint: (!missing.is_empty())
+                        .then(|| format!("set {}", missing.join(" and "))),
+                }
             }))
             .collect()
     })
@@ -3386,19 +3390,32 @@ command = "/bin/echo"
 
     #[test]
     fn provider_directory_lists_builtins_with_aliases_and_custom_endpoints() {
-        let custom: CustomProviders = Arc::new(BTreeMap::from([(
-            "local".to_owned(),
-            CustomProviderConfig {
+        let endpoint =
+            |api_key_env: Option<&str>, env_headers: &[(&str, &str)]| CustomProviderConfig {
                 kind: CustomProviderKind::OpenAiCompatible,
                 base_url: "http://localhost:1/v1".into(),
-                api_key_env: None,
+                api_key_env: api_key_env.map(str::to_owned),
                 default_model: None,
                 context_window: None,
                 images: false,
                 headers: BTreeMap::new(),
-                env_headers: BTreeMap::new(),
-            },
-        )]));
+                env_headers: env_headers
+                    .iter()
+                    .map(|(header, variable)| ((*header).to_owned(), (*variable).to_owned()))
+                    .collect(),
+            };
+        // Variable names no environment sets, so the test never depends on
+        // (or mutates) the real environment.
+        let custom: CustomProviders = Arc::new(BTreeMap::from([
+            ("local".to_owned(), endpoint(None, &[])),
+            (
+                "locked".to_owned(),
+                endpoint(
+                    Some("HARNESS_TEST_UNSET_KEY_7F3A"),
+                    &[("X-Token", "HARNESS_TEST_UNSET_TOKEN_7F3A")],
+                ),
+            ),
+        ]));
         // Only Codex counts as signed in here; the real check is never run.
         let entries =
             provider_directory_with(custom, || |provider| provider == ProviderArg::OpenAiCodex)();
@@ -3411,7 +3428,8 @@ command = "/bin/echo"
                 "github-copilot",
                 "openai-codex",
                 "anthropic-claude",
-                "local"
+                "local",
+                "locked"
             ]
         );
         let claude = &entries[4];
@@ -3428,6 +3446,12 @@ command = "/bin/echo"
         assert!(entries[3].available && entries[3].setup_hint.is_none());
         assert_eq!(entries[3].aliases, ["codex"]);
         assert!(entries[5].available);
+        // An endpoint whose credentials are missing would fail to build.
+        assert!(!entries[6].available);
+        assert_eq!(
+            entries[6].setup_hint.as_deref(),
+            Some("set HARNESS_TEST_UNSET_KEY_7F3A and HARNESS_TEST_UNSET_TOKEN_7F3A")
+        );
     }
 
     #[test]

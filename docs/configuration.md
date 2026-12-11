@@ -544,8 +544,8 @@ is the enforcement, not prompt wording.
 Subagents run on the parent's model unless a delegation names another one
 ("spin up 3 deepseeks to …"). The `models` tool lists the providers this
 machine can reach (an API key in the environment, a stored login, or a
-`[providers.<name>]` endpoint) and their models, and explains how a request
-resolves:
+`[providers.<name>]` endpoint whose `api_key_env` and `env_headers` variables
+are set) and their models, and explains how a request resolves:
 
 - A family name picks its newest version: `opus` is the newest Opus, `opus 4`
   the newest 4.x. An exact id, such as `claude-opus-4-5`, is never upgraded,
