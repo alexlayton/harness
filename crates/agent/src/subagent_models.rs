@@ -19,10 +19,15 @@ use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::OnceCell;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Bound for one provider's model-list request.
 const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a failed model list is remembered. Without it a fan-out
+/// against an unreachable provider would retry once per waiting delegation,
+/// each waiting out its own timeout in turn.
+const FAILED_LIST_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Models listed per provider in an all-provider overview.
 const OVERVIEW_MODELS_PER_PROVIDER: usize = 60;
 /// Models listed for a single requested provider.
@@ -109,10 +114,13 @@ pub(crate) struct ModelDirectory {
     /// one HTTP client and credential handle.
     providers: Mutex<HashMap<String, Arc<dyn Provider>>>,
     /// One cell per provider: concurrent first lookups (a fan-out of
-    /// several delegations) share a single list request. Failures are not
-    /// cached, so a later call retries.
-    catalogs: Mutex<HashMap<String, Arc<OnceCell<Vec<ModelInfo>>>>>,
+    /// several delegations) share a single list request. A failure is kept
+    /// for [`FAILED_LIST_RETRY_AFTER`], then the cell is replaced.
+    catalogs: Mutex<HashMap<String, CatalogCell>>,
 }
+
+/// When a list was fetched, and its result.
+type CatalogCell = Arc<OnceCell<(Instant, Result<Vec<ModelInfo>, String>)>>;
 
 impl ModelDirectory {
     pub(crate) fn new(settings: SubagentModelSettings, factory: Option<ProviderFactory>) -> Self {
@@ -169,17 +177,30 @@ impl ModelDirectory {
         if name.eq_ignore_ascii_case(current.name()) {
             return Ok(current.provider.clone());
         }
-        let mut providers = self.providers.lock().expect("provider cache poisoned");
-        if let Some(provider) = providers.get(name) {
+        if let Some(provider) = self
+            .providers
+            .lock()
+            .expect("provider cache poisoned")
+            .get(name)
+        {
             return Ok(provider.clone());
         }
         let factory = self
             .factory
             .as_ref()
             .ok_or("provider switching is unavailable in this host")?;
-        let provider = factory(name).map_err(|error| format!("{name}: {error}"))?;
-        providers.insert(name.to_owned(), provider.clone());
-        Ok(provider)
+        // Built outside the lock: construction may read credential files.
+        // A concurrent build of the same provider is harmless; the first
+        // one cached wins so later calls share it.
+        let provider = crate::blocking::blocking_io(|| factory(name))
+            .map_err(|error| format!("{name}: {error}"))?;
+        Ok(self
+            .providers
+            .lock()
+            .expect("provider cache poisoned")
+            .entry(name.to_owned())
+            .or_insert(provider)
+            .clone())
     }
 
     /// The provider's model list, fetched once and cached. When the live
@@ -190,43 +211,58 @@ impl ModelDirectory {
         current: &CurrentModel<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<ModelInfo>, String> {
-        let cell = self
-            .catalogs
-            .lock()
-            .expect("catalog cache poisoned")
-            .entry(name.to_owned())
-            .or_default()
-            .clone();
-        let provider = self.provider(name, current)?;
-        cell.get_or_try_init(|| async {
-            let listed = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("cancelled by user".to_owned()),
-                result = tokio::time::timeout(MODEL_LIST_TIMEOUT, provider.list_models()) => result,
-            };
-            let error = match listed {
-                Ok(Ok(models)) if !models.is_empty() => return Ok(models),
-                Ok(Ok(_)) => "the provider listed no models".to_owned(),
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "the model list request timed out".to_owned(),
-            };
-            let fallback: Vec<ModelInfo> = llm::catalog::remote_models(name)
-                .into_iter()
-                .map(|model| ModelInfo {
-                    id: model.id,
-                    name: model.name,
-                    context_length: model.context_length,
-                })
-                .collect();
-            if fallback.is_empty() {
-                Err(format!("could not list {name} models: {error}"))
-            } else {
-                tracing::warn!(provider = %name, %error, "using cached catalogue for subagent models");
-                Ok(fallback)
+        let cell = {
+            let mut catalogs = self.catalogs.lock().expect("catalog cache poisoned");
+            let cell = catalogs.entry(name.to_owned()).or_default();
+            if let Some((fetched, Err(_))) = cell.get()
+                && fetched.elapsed() >= FAILED_LIST_RETRY_AFTER
+            {
+                *cell = CatalogCell::default();
             }
-        })
-        .await
-        .cloned()
+            cell.clone()
+        };
+        let provider = self.provider(name, current)?;
+        // Cancellation is the caller's, so it stays outside the shared
+        // initializer: one cancelled delegation must neither record a
+        // failure for its siblings nor stop their lookup (dropping this
+        // future hands initialization to the next waiter).
+        let fetch = cell.get_or_init(|| async {
+            let result = Self::fetch_catalog(name, provider).await;
+            (Instant::now(), result)
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("cancelled by user".to_owned()),
+            (_, result) = fetch => result.clone(),
+        }
+    }
+
+    /// One bounded list request, falling back to the models.dev catalogue.
+    async fn fetch_catalog(
+        name: &str,
+        provider: Arc<dyn Provider>,
+    ) -> Result<Vec<ModelInfo>, String> {
+        let listed = tokio::time::timeout(MODEL_LIST_TIMEOUT, provider.list_models()).await;
+        let error = match listed {
+            Ok(Ok(models)) if !models.is_empty() => return Ok(models),
+            Ok(Ok(_)) => "the provider listed no models".to_owned(),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the model list request timed out".to_owned(),
+        };
+        let fallback: Vec<ModelInfo> = llm::catalog::remote_models(name)
+            .into_iter()
+            .map(|model| ModelInfo {
+                id: model.id,
+                name: model.name,
+                context_length: model.context_length,
+            })
+            .collect();
+        if fallback.is_empty() {
+            Err(format!("could not list {name} models: {error}"))
+        } else {
+            tracing::warn!(provider = %name, %error, "using cached catalogue for subagent models");
+            Ok(fallback)
+        }
     }
 
     /// Split `[<provider>:]<model>`. The prefix counts as a provider only
@@ -762,23 +798,25 @@ mod tests {
         assert_eq!(opencode.lists.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
-    async fn failed_lists_are_retried_and_explicit_ids_still_work() {
-        let failing = ListedProvider::failing("custom");
-        let factory: ProviderFactory = Arc::new({
-            let failing = failing.clone();
-            move |_: &str| Ok(failing.clone() as Arc<dyn Provider>)
-        });
-        let directory = ModelDirectory::new(
+    fn single_provider_directory(provider: Arc<dyn Provider>) -> ModelDirectory {
+        let name = provider.name().to_owned();
+        ModelDirectory::new(
             SubagentModelSettings {
-                providers: Some(Arc::new(|| vec![entry("custom", true)])),
+                providers: Some(Arc::new(move || vec![entry(&name, true)])),
                 ..SubagentModelSettings::default()
             },
-            Some(factory),
-        );
+            Some(Arc::new(move |_: &str| Ok(provider.clone()))),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_lists_are_remembered_briefly_and_explicit_ids_still_work() {
+        let failing = ListedProvider::failing("custom");
+        let directory = single_provider_directory(failing.clone());
         let fixture = fixture(&[], None);
         let current = fixture.current();
         let cancel = CancellationToken::new();
+        // A named provider whose list fails still takes the id as typed.
         let resolved = directory
             .resolve("custom:my-local-model", &current, &cancel)
             .await
@@ -788,7 +826,83 @@ mod tests {
             .resolve("custom:other", &current, &cancel)
             .await
             .unwrap();
-        assert_eq!(failing.lists.load(Ordering::SeqCst), 2);
+        assert_eq!(failing.lists.load(Ordering::SeqCst), 1, "failure is cached");
+        tokio::time::advance(FAILED_LIST_RETRY_AFTER).await;
+        directory
+            .resolve("custom:other", &current, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(failing.lists.load(Ordering::SeqCst), 2, "then retried");
+    }
+
+    #[tokio::test]
+    async fn a_fan_out_against_a_failing_provider_lists_once() {
+        let failing = ListedProvider::failing("custom");
+        let directory = single_provider_directory(failing.clone());
+        let fixture = fixture(&[], None);
+        let current = fixture.current();
+        let cancel = CancellationToken::new();
+        join_all((0..5).map(|_| directory.resolve("custom:m", &current, &cancel))).await;
+        assert_eq!(failing.lists.load(Ordering::SeqCst), 1);
+    }
+
+    /// Lists one model `m`, but only once `release` is cancelled.
+    struct GatedProvider {
+        release: CancellationToken,
+        lists: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for GatedProvider {
+        fn name(&self) -> &str {
+            "gated"
+        }
+
+        async fn stream(&self, _request: &CompletionRequest) -> Result<EventStream, LlmError> {
+            Err(LlmError::Stream("not used".into()))
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.release.cancelled().await;
+            Ok(vec![ModelInfo {
+                id: "m-1".into(),
+                name: None,
+                context_length: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_delegation_does_not_fail_its_siblings_lookup() {
+        let gated = Arc::new(GatedProvider {
+            release: CancellationToken::new(),
+            lists: AtomicUsize::new(0),
+        });
+        let directory = single_provider_directory(gated.clone());
+        let fixture = fixture(&[], None);
+        let current = fixture.current();
+        let cancelled = CancellationToken::new();
+        let sibling = CancellationToken::new();
+        let (first, second, ()) = tokio::join!(
+            directory.resolve("gated:m", &current, &cancelled),
+            directory.resolve("gated:m", &current, &sibling),
+            async {
+                tokio::task::yield_now().await;
+                cancelled.cancel();
+                tokio::task::yield_now().await;
+                gated.release.cancel();
+            },
+        );
+        assert_eq!(first.err().as_deref(), Some("cancelled by user"));
+        assert_eq!(second.unwrap().model, "m-1");
+        // The sibling's success is what the cache now holds.
+        let lists = gated.lists.load(Ordering::SeqCst);
+        directory
+            .resolve("gated:m", &current, &sibling)
+            .await
+            .unwrap();
+        assert_eq!(gated.lists.load(Ordering::SeqCst), lists);
     }
 
     #[tokio::test]

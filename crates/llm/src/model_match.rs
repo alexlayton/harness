@@ -34,7 +34,9 @@ use std::cmp::Ordering;
 /// One concrete model on one provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelCandidate {
+    /// Canonical provider name, as given in the catalogue list.
     pub provider: String,
+    /// The provider's own entry, with its exact id.
     pub model: ModelInfo,
 }
 

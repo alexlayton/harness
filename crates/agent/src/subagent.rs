@@ -477,9 +477,6 @@ impl SubagentRunnerImpl {
         target: Option<ResolvedModel>,
         cancel: CancellationToken,
     ) -> Result<String, String> {
-        if self.config.max_turns == 0 {
-            return Err("subagents are disabled".into());
-        }
         let started = Instant::now();
         // One snapshot per child run: every request, the child-session
         // header/lineage, and retry logging use the selection that existed
@@ -1016,6 +1013,7 @@ impl SubagentRunner for SubagentRunnerImpl {
             mode,
             model,
         } = request;
+        // Checked before resolution so a disabled runner never lists models.
         if self.config.max_turns == 0 {
             return Err("subagents are disabled".into());
         }
@@ -1246,12 +1244,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "go",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "go", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1281,12 +1274,7 @@ mod tests {
         let runner = runner_with(provider);
         let error = runner
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "go",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "go", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1318,12 +1306,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "go",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "go", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1345,12 +1328,7 @@ mod tests {
         ]]));
         let error = runner_with(provider)
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "scan the crate",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "scan the crate", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1370,12 +1348,7 @@ mod tests {
         )]]));
         let error = runner_with(provider)
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "scan the crate",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "scan the crate", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1393,12 +1366,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "audit",
-                    prompt: "scan the crate",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit", "scan the crate", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1430,12 +1398,11 @@ mod tests {
 
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "audit secret-value",
-                    prompt: "inspect secret-value",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request(
+                    "audit secret-value",
+                    "inspect secret-value",
+                    SubagentMode::ReadOnly,
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -1456,12 +1423,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         runner
             .run(
-                SubagentRequest {
-                    description: "fix it",
-                    prompt: "edit the file",
-                    mode: SubagentMode::Workspace,
-                    model: None,
-                },
+                request("fix it", "edit the file", SubagentMode::Workspace),
                 CancellationToken::new(),
             )
             .await
@@ -1686,12 +1648,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "loop",
-                    prompt: "keep exploring",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("loop", "keep exploring", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -1735,12 +1692,7 @@ mod tests {
         let runner = runner_with(provider.clone());
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "loop",
-                    prompt: "keep exploring",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("loop", "keep exploring", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2212,12 +2164,7 @@ mod tests {
         );
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "audit tui",
-                    prompt: "scan it",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("audit tui", "scan it", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2556,12 +2503,7 @@ mod tests {
         // Child one runs on provider/model A.
         let first = runner
             .run(
-                SubagentRequest {
-                    description: "child one",
-                    prompt: "p",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("child one", "p", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2572,12 +2514,7 @@ mod tests {
         runner.update_model(provider_b.clone() as Arc<dyn Provider>, "model-b");
         let second = runner
             .run(
-                SubagentRequest {
-                    description: "child two",
-                    prompt: "p",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("child two", "p", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2638,12 +2575,7 @@ mod tests {
 
         runner
             .run(
-                SubagentRequest {
-                    description: "child a",
-                    prompt: "p",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("child a", "p", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2651,12 +2583,7 @@ mod tests {
         runner.update_parent_session(Some(parent_b.id()));
         runner
             .run(
-                SubagentRequest {
-                    description: "child b",
-                    prompt: "p",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request("child b", "p", SubagentMode::ReadOnly),
                 CancellationToken::new(),
             )
             .await
@@ -2736,12 +2663,11 @@ mod tests {
         );
         let report = runner
             .run(
-                SubagentRequest {
-                    description: "durable task",
-                    prompt: "read lib.rs and report",
-                    mode: SubagentMode::ReadOnly,
-                    model: None,
-                },
+                request(
+                    "durable task",
+                    "read lib.rs and report",
+                    SubagentMode::ReadOnly,
+                ),
                 CancellationToken::new(),
             )
             .await

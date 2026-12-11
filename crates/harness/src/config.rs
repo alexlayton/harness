@@ -2002,19 +2002,17 @@ pub fn build_provider_with_auths(
 
 /// Whether this machine can build `provider` right now, judged from local
 /// state only: an API key in the environment or a stored OAuth credential.
-/// Never refreshes a token or touches the network.
-fn builtin_available(provider: ProviderArg) -> bool {
+/// Reads the credential store directly rather than constructing OAuth
+/// handles, which would build an HTTP client per provider on every check;
+/// it never refreshes a token or touches the network.
+fn builtin_available(store: &auth::AuthStore, provider: ProviderArg) -> bool {
     match provider {
         ProviderArg::OpencodeGo | ProviderArg::Openrouter => env_api_key(provider).is_some(),
-        ProviderArg::GithubCopilot => CopilotAuth::from_default()
-            .and_then(|auth| auth.credential())
-            .is_ok_and(|credential| credential.is_some()),
-        ProviderArg::OpenAiCodex => OpenAiCodexAuth::from_default()
-            .and_then(|auth| auth.credential())
-            .is_ok_and(|credential| credential.is_some()),
-        ProviderArg::AnthropicSubscription => AnthropicSubscriptionAuth::from_default()
-            .and_then(|auth| auth.credential())
-            .is_ok_and(|credential| credential.is_some()),
+        ProviderArg::GithubCopilot => store.copilot().is_ok_and(|found| found.is_some()),
+        ProviderArg::OpenAiCodex => store.openai_codex().is_ok_and(|found| found.is_some()),
+        ProviderArg::AnthropicSubscription => store
+            .anthropic_subscription()
+            .is_ok_and(|found| found.is_some()),
     }
 }
 
@@ -2036,16 +2034,24 @@ fn builtin_setup_hint(provider: ProviderArg) -> String {
 /// local availability, plus each `[providers.<name>]` endpoint, which is
 /// always considered reachable because its key is optional.
 pub fn provider_directory(custom_providers: CustomProviders) -> agent::ProviderDirectory {
-    provider_directory_with(custom_providers, builtin_available)
+    provider_directory_with(custom_providers, || {
+        let store = auth::AuthStore::default();
+        move |provider| builtin_available(&store, provider)
+    })
 }
 
 /// [`provider_directory`] with an injectable availability check, so tests
 /// never read the real credential store.
-fn provider_directory_with(
+fn provider_directory_with<C, F>(
     custom_providers: CustomProviders,
-    available: fn(ProviderArg) -> bool,
-) -> agent::ProviderDirectory {
+    checker: C,
+) -> agent::ProviderDirectory
+where
+    C: Fn() -> F + Send + Sync + 'static,
+    F: Fn(ProviderArg) -> bool,
+{
     Arc::new(move || {
+        let available = checker();
         ProviderArg::ALL
             .iter()
             .map(|&provider| {
@@ -3395,7 +3401,7 @@ command = "/bin/echo"
         )]));
         // Only Codex counts as signed in here; the real check is never run.
         let entries =
-            provider_directory_with(custom, |provider| provider == ProviderArg::OpenAiCodex)();
+            provider_directory_with(custom, || |provider| provider == ProviderArg::OpenAiCodex)();
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(
             names,

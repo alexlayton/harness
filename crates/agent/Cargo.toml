@@ -23,3 +23,5 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 session = { workspace = true, features = ["test-hooks"] }
 tempfile = "3"
+# Paused clocks for time-based cache tests.
+tokio = { workspace = true, features = ["test-util"] }

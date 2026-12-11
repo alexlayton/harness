@@ -38,6 +38,8 @@ pub struct ModelsTool {
 }
 
 impl ModelsTool {
+    /// Wrap the host's catalogue; register through
+    /// `ToolRegistry::register_models`.
     pub fn new(catalog: Arc<dyn ModelCatalog>) -> Self {
         Self { catalog }
     }
