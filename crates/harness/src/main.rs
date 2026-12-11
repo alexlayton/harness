@@ -466,6 +466,7 @@ async fn run_application(
         .with_project_context(context_bundle.rendered)
         .with_compaction(config.compaction.clone())
         .with_subagents(config.subagents, config.rtk)
+        .with_subagent_models(config.subagent_model_settings())
         .with_mcp_servers(config.mcp_servers.clone())
         .with_session(session_store, session)
         .with_prewalk(config.prewalk.settings(cli.resume.is_some())?)

@@ -194,6 +194,15 @@ pub struct SubagentConfig {
     /// How many subagents may run at once when several are delegated in one
     /// response.
     pub max_concurrent: Option<usize>,
+    /// Model for delegations that name none, as `[<provider>:]<model>`. A
+    /// family name such as `deepseek` picks its newest version. Unset
+    /// follows the parent's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Providers that win, in order, when several offer a requested model.
+    /// Empty lets the parent's provider win; otherwise the agent asks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_providers: Vec<String>,
 }
 
 /// Opt-in codemode settings parsed from `[codemode]`.
@@ -774,7 +783,33 @@ impl FileConfig {
         for (name, provider) in &self.providers {
             provider.validate(name)?;
         }
+        self.preferred_subagent_providers()?;
+        if let Some(model) = self.subagents.as_ref().and_then(|s| s.model.as_deref())
+            && model.trim().is_empty()
+        {
+            return Err(anyhow!("[subagents].model must not be blank"));
+        }
         Ok(())
+    }
+
+    /// `[subagents].preferred_providers` with aliases replaced by canonical
+    /// names; an unknown name is an error so a typo cannot silently turn
+    /// every tie into a question.
+    fn preferred_subagent_providers(&self) -> Result<Vec<String>> {
+        let names = self
+            .subagents
+            .as_ref()
+            .map_or(&[][..], |subagents| &subagents.preferred_providers);
+        names
+            .iter()
+            .map(|name| {
+                self.provider_choice(name.trim())
+                    .map(|choice| choice.to_string())
+                    .ok_or_else(|| {
+                        anyhow!("[subagents].preferred_providers: unknown provider `{name}`")
+                    })
+            })
+            .collect()
     }
 
     /// Resolve a provider name against the built-ins, then `[providers]`.
@@ -1507,6 +1542,10 @@ pub struct Config {
     pub compaction: CompactionPolicy,
     /// Resolved subagent bounds (file `[subagents]` over defaults).
     pub subagents: SubagentPolicy,
+    /// `[subagents].model`: the model for delegations that name none.
+    pub subagent_model: Option<String>,
+    /// `[subagents].preferred_providers`, canonically named.
+    pub subagent_preferred_providers: Vec<String>,
     /// Selected codemode tools, present only when codemode is enabled.
     pub codemode: Option<Vec<String>>,
     /// Resolved once at startup. Its `Debug` implementation omits values.
@@ -1547,7 +1586,25 @@ impl Config {
         if self.rtk != running.rtk {
             changed.push("rtk");
         }
+        // The subagent runner is assembled once, with its bounds and model
+        // settings baked in.
+        if self.subagents != running.subagents
+            || self.subagent_model != running.subagent_model
+            || self.subagent_preferred_providers != running.subagent_preferred_providers
+        {
+            changed.push("subagents");
+        }
         changed
+    }
+
+    /// Model selection settings for subagents, including which providers
+    /// this machine can reach.
+    pub fn subagent_model_settings(&self) -> agent::SubagentModelSettings {
+        agent::SubagentModelSettings {
+            providers: Some(provider_directory(self.custom_providers.clone())),
+            default_model: self.subagent_model.clone(),
+            preferred_providers: self.subagent_preferred_providers.clone(),
+        }
     }
 
     /// Everything `/reload` applies to a live agent: model selections plus
@@ -1790,6 +1847,19 @@ impl Config {
         {
             return Err(anyhow!("prewalk model cannot contain a configured secret"));
         }
+        let subagent_model = file
+            .subagents
+            .as_ref()
+            .and_then(|subagents| subagents.model.as_deref())
+            .map(|model| model.trim().to_owned());
+        if let Some(model) = &subagent_model
+            && secret_masker.mask_text(model) != *model
+        {
+            return Err(anyhow!(
+                "[subagents].model cannot contain a configured secret"
+            ));
+        }
+        let subagent_preferred_providers = file.preferred_subagent_providers()?;
         // Select before expanding `${ENV_VAR}` values: an opt-in server that
         // this launch does not request must not need its credentials.
         let selected = match &file.mcp {
@@ -1828,6 +1898,8 @@ impl Config {
                 .as_ref()
                 .map(resolve_subagents)
                 .unwrap_or_default(),
+            subagent_model,
+            subagent_preferred_providers,
             codemode: file
                 .codemode
                 .as_ref()
@@ -1925,6 +1997,82 @@ pub fn build_provider_with_auths(
             };
             Arc::new(OpenAiCodexProvider::new(auth)) as Arc<dyn Provider>
         }
+    })
+}
+
+/// Whether this machine can build `provider` right now, judged from local
+/// state only: an API key in the environment or a stored OAuth credential.
+/// Never refreshes a token or touches the network.
+fn builtin_available(provider: ProviderArg) -> bool {
+    match provider {
+        ProviderArg::OpencodeGo | ProviderArg::Openrouter => env_api_key(provider).is_some(),
+        ProviderArg::GithubCopilot => CopilotAuth::from_default()
+            .and_then(|auth| auth.credential())
+            .is_ok_and(|credential| credential.is_some()),
+        ProviderArg::OpenAiCodex => OpenAiCodexAuth::from_default()
+            .and_then(|auth| auth.credential())
+            .is_ok_and(|credential| credential.is_some()),
+        ProviderArg::AnthropicSubscription => AnthropicSubscriptionAuth::from_default()
+            .and_then(|auth| auth.credential())
+            .is_ok_and(|credential| credential.is_some()),
+    }
+}
+
+/// What a user must do to make an unavailable built-in provider usable.
+fn builtin_setup_hint(provider: ProviderArg) -> String {
+    match provider {
+        ProviderArg::OpencodeGo | ProviderArg::Openrouter => {
+            format!("set {}", provider.env_vars().join(" or "))
+        }
+        ProviderArg::GithubCopilot
+        | ProviderArg::OpenAiCodex
+        | ProviderArg::AnthropicSubscription => {
+            format!("run `harness login {provider}`")
+        }
+    }
+}
+
+/// The providers subagents may use: every built-in with its aliases and
+/// local availability, plus each `[providers.<name>]` endpoint, which is
+/// always considered reachable because its key is optional.
+pub fn provider_directory(custom_providers: CustomProviders) -> agent::ProviderDirectory {
+    provider_directory_with(custom_providers, builtin_available)
+}
+
+/// [`provider_directory`] with an injectable availability check, so tests
+/// never read the real credential store.
+fn provider_directory_with(
+    custom_providers: CustomProviders,
+    available: fn(ProviderArg) -> bool,
+) -> agent::ProviderDirectory {
+    Arc::new(move || {
+        ProviderArg::ALL
+            .iter()
+            .map(|&provider| {
+                let available = available(provider);
+                agent::ProviderEntry {
+                    name: provider.to_string(),
+                    aliases: provider
+                        .to_possible_value()
+                        .map(|value| {
+                            value
+                                .get_name_and_aliases()
+                                .skip(1)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    available,
+                    setup_hint: (!available).then(|| builtin_setup_hint(provider)),
+                }
+            })
+            .chain(custom_providers.keys().map(|name| agent::ProviderEntry {
+                name: name.clone(),
+                aliases: Vec::new(),
+                available: true,
+                setup_hint: None,
+            }))
+            .collect()
     })
 }
 
@@ -2394,6 +2542,7 @@ mod tests {
             subagents: Some(crate::config::SubagentConfig {
                 max_turns: Some(10),
                 max_concurrent: Some(2),
+                ..crate::config::SubagentConfig::default()
             }),
             codemode: None,
             secrets: None,
@@ -3158,6 +3307,121 @@ command = "/bin/echo"
             reload(&with_rtk, &running).notice.as_deref(),
             Some("Restart harness to apply: rtk")
         );
+        for subagents in [
+            "[subagents]\nmax_turns = 3\n",
+            "[subagents]\nmodel = \"deepseek\"\n",
+            "[subagents]\npreferred_providers = [\"openrouter\"]\n",
+        ] {
+            let changed = file(&format!(
+                "provider = \"openrouter\"\nmodel = \"a\"\n{subagents}"
+            ));
+            assert_eq!(
+                reload(&changed, &running).notice.as_deref(),
+                Some("Restart harness to apply: subagents"),
+                "{subagents}"
+            );
+        }
+    }
+
+    #[test]
+    fn subagent_model_settings_parse_canonicalize_and_validate() {
+        let path = PathBuf::from("config.toml");
+        let resolve = |toml: &str| -> Result<Config> {
+            let file = parse_file_config(toml, &path)?;
+            Config::resolve_from_file(&Cli::default(), &file, path.clone(), |_| {
+                Some("test-key".into())
+            })
+        };
+        let unset = resolve("provider = 'openrouter'").unwrap();
+        assert_eq!(unset.subagent_model, None);
+        assert!(unset.subagent_preferred_providers.is_empty());
+
+        let config = resolve(
+            "provider = 'openrouter'\n\
+             [providers.local]\ntype = 'openai-compatible'\nbase_url = 'http://localhost:1/v1'\n\
+             [subagents]\nmodel = ' go:deepseek '\n\
+             preferred_providers = ['claude', 'copilot', 'local']",
+        )
+        .unwrap();
+        assert_eq!(config.subagent_model.as_deref(), Some("go:deepseek"));
+        assert_eq!(
+            config.subagent_preferred_providers,
+            ["anthropic-claude", "github-copilot", "local"]
+        );
+        let settings = config.subagent_model_settings();
+        assert_eq!(settings.default_model.as_deref(), Some("go:deepseek"));
+        assert!(settings.providers.is_some());
+
+        let error = resolve("provider = 'openrouter'\n[subagents]\npreferred_providers = ['nope']")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown provider `nope`"),
+            "{error}"
+        );
+        let error = resolve("provider = 'openrouter'\n[subagents]\nmodel = '  '").unwrap_err();
+        assert!(error.to_string().contains("[subagents].model"), "{error}");
+
+        // The new keys round-trip and stay out of files that never set them.
+        let file = parse_file_config(
+            "[subagents]\nmax_turns = 4\nmodel = 'opus'\npreferred_providers = ['codex']",
+            &path,
+        )
+        .unwrap();
+        let saved = toml::to_string(&file).unwrap();
+        assert_eq!(toml::from_str::<FileConfig>(&saved).unwrap(), file);
+        let bare =
+            toml::to_string(&parse_file_config("[subagents]\nmax_turns = 4", &path).unwrap())
+                .unwrap();
+        assert!(
+            !bare.contains("model") && !bare.contains("preferred"),
+            "{bare}"
+        );
+    }
+
+    #[test]
+    fn provider_directory_lists_builtins_with_aliases_and_custom_endpoints() {
+        let custom: CustomProviders = Arc::new(BTreeMap::from([(
+            "local".to_owned(),
+            CustomProviderConfig {
+                kind: CustomProviderKind::OpenAiCompatible,
+                base_url: "http://localhost:1/v1".into(),
+                api_key_env: None,
+                default_model: None,
+                context_window: None,
+                images: false,
+                headers: BTreeMap::new(),
+                env_headers: BTreeMap::new(),
+            },
+        )]));
+        // Only Codex counts as signed in here; the real check is never run.
+        let entries =
+            provider_directory_with(custom, |provider| provider == ProviderArg::OpenAiCodex)();
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "opencode-go",
+                "openrouter",
+                "github-copilot",
+                "openai-codex",
+                "anthropic-claude",
+                "local"
+            ]
+        );
+        let claude = &entries[4];
+        assert!(claude.aliases.contains(&"claude".to_owned()));
+        assert!(!claude.available);
+        assert_eq!(
+            claude.setup_hint.as_deref(),
+            Some("run `harness login anthropic-claude`")
+        );
+        assert_eq!(
+            entries[1].setup_hint.as_deref(),
+            Some("set OPENROUTER_API_KEY")
+        );
+        assert!(entries[3].available && entries[3].setup_hint.is_none());
+        assert_eq!(entries[3].aliases, ["codex"]);
+        assert!(entries[5].available);
     }
 
     #[test]

@@ -575,6 +575,7 @@ async fn run_headless_resolved(
         .with_stream_recovery(StreamRecovery::Replace)
         .with_compaction(config.compaction.clone())
         .with_subagents(config.subagents, config.rtk)
+        .with_subagent_models(config.subagent_model_settings())
         .with_mcp_servers(config.mcp_servers.clone())
         .with_project_context(project_context)
         .with_prewalk(config.prewalk.settings(args.resume.is_some())?)
