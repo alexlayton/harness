@@ -19,8 +19,10 @@
 //! model's name tokens and any requested version is a prefix of the model's
 //! version. Among the matching lines the one with the fewest name tokens
 //! wins (`gpt` means `gpt-5.5`, not `gpt-5.5-mini`), and within that line the
-//! newest version wins. Ties between different lines are ambiguous: the
-//! caller must ask instead of guessing. When the winner is offered by more
+//! newest version wins. Ties between different lines are ambiguous, and so
+//! is a plain line that another matching line has overtaken (`gpt` when
+//! only `gpt-6-sol` is newer than `gpt-5.6`): the caller must ask instead of
+//! guessing. When the winner is offered by more
 //! than one provider, [`ProviderPreference`] picks one or the result is
 //! ambiguous between providers.
 //!
@@ -155,6 +157,33 @@ pub fn resolve_model(
         return ModelResolution::AmbiguousModel(newest);
     }
     let best = newest_in_line(&matches, lines[0]);
+    // The plainest line only stands for "the latest" when no variant line
+    // has moved past it (`gpt` must not mean 5.6 when `gpt-6.2-sol`
+    // exists); otherwise the user has to pick.
+    if let Some(base) = best
+        .first()
+        .map(|candidate| ParsedId::parse(&candidate.model.id))
+    {
+        let mut newer_lines: Vec<&str> = matches
+            .iter()
+            .filter(|(_, parsed)| {
+                parsed.line != base.line
+                    && compare_versions(&parsed.version, &base.version) == Ordering::Greater
+            })
+            .map(|(_, parsed)| parsed.line.as_str())
+            .collect();
+        newer_lines.sort_unstable();
+        newer_lines.dedup();
+        if !newer_lines.is_empty() {
+            let mut candidates: Vec<ModelCandidate> = best.into_iter().take(1).collect();
+            candidates.extend(
+                newer_lines
+                    .iter()
+                    .filter_map(|line| newest_in_line(&matches, line).into_iter().next()),
+            );
+            return ModelResolution::AmbiguousModel(candidates);
+        }
+    }
     let mut providers: Vec<&str> = best
         .iter()
         .map(|candidate| candidate.provider.as_str())
@@ -497,6 +526,51 @@ mod tests {
                 ProviderPreference::default()
             )),
             "opencode-go:deepseek-v4-flash"
+        );
+    }
+
+    #[test]
+    fn a_plain_line_behind_newer_variants_is_ambiguous() {
+        let catalogs = catalogs(&[(
+            "openai-codex",
+            &[
+                "gpt-5.6",
+                "gpt-5.6-sol",
+                "gpt-6.2-sol",
+                "gpt-6-luna",
+                "gpt-5.4-mini",
+            ],
+        )]);
+        let ModelResolution::AmbiguousModel(candidates) =
+            resolve_model("gpt", &catalogs, ProviderPreference::default())
+        else {
+            panic!("expected model ambiguity");
+        };
+        // The plain newest first, then each line that has moved past it.
+        assert_eq!(
+            ids(&candidates),
+            [
+                "openai-codex:gpt-5.6",
+                "openai-codex:gpt-6-luna",
+                "openai-codex:gpt-6.2-sol",
+            ]
+        );
+        // Naming the variant, or a version only the plain line has, is fine.
+        assert_eq!(
+            resolved(resolve_model(
+                "gpt sol",
+                &catalogs,
+                ProviderPreference::default()
+            )),
+            "openai-codex:gpt-6.2-sol"
+        );
+        assert_eq!(
+            resolved(resolve_model(
+                "gpt 5",
+                &catalogs,
+                ProviderPreference::default()
+            )),
+            "openai-codex:gpt-5.6"
         );
     }
 
