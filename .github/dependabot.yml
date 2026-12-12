@@ -5,6 +5,15 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
+    ignore:
+      # rmcp requires sse-stream ^0.2 and re-exports its `Sse` in the
+      # StreamableHttpClient trait that `crates/mcp` implements, so a 0.3 bump
+      # leaves two incompatible copies of the type in one signature and fails
+      # to compile. Revisit once a released rmcp accepts 0.3.
+      - dependency-name: sse-stream
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
   - package-ecosystem: github-actions
     directory: /
     schedule:
