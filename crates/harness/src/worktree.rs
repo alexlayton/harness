@@ -476,7 +476,7 @@ fn default_state_root() -> Result<PathBuf> {
         std::env::var_os("HARNESS_STATE_DIR")
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
-        dirs::home_dir(),
+        crate::config::home_dir(),
     )
 }
 

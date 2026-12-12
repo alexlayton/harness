@@ -567,7 +567,7 @@ impl Eq for FileConfig {}
 /// `HARNESS_CONFIG_DIR` is intentionally checked first so tests and isolated
 /// launches do not need to touch the user's home directory.  XDG is honored
 /// for Linux-style installations, while the fallback remains explicitly
-/// `~/.config/harness` rather than the platform-specific `dirs::config_dir`.
+/// `~/.config/harness` rather than a platform-specific config directory.
 pub fn config_dir() -> PathBuf {
     if let Some(path) = non_empty_env_path("HARNESS_CONFIG_DIR") {
         return path;
@@ -575,13 +575,21 @@ pub fn config_dir() -> PathBuf {
     if let Some(path) = non_empty_env_path("XDG_CONFIG_HOME") {
         return path.join("harness");
     }
-    dirs::home_dir()
+    home_dir()
         .map(|home| home.join(".config").join("harness"))
         .unwrap_or_else(|| PathBuf::from(".config").join("harness"))
 }
 
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+/// The user's home directory.
+///
+/// Matches the `HOME`-then-`USERPROFILE` lookup used by `auth` and `tools`
+/// rather than the `dirs` crate, whose only use here was this one call.
+pub fn home_dir() -> Option<PathBuf> {
+    non_empty_env_path("HOME").or_else(|| non_empty_env_path("USERPROFILE"))
 }
 
 fn non_empty_env_path(name: &str) -> Option<PathBuf> {
