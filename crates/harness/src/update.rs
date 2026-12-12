@@ -49,6 +49,110 @@ fn update_notice(current: &str, latest: &str) -> Option<String> {
         .then(|| format!("New version available: {latest} (run `harness update`)"))
 }
 
+/// How long a cached release check is trusted before another is attempted.
+/// One request per half-day keeps startup off the network without hiding a
+/// release for long.
+const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// `$HARNESS_STATE_DIR/update-check.json`, else `~/.harness/update-check.json`.
+/// Sibling of the models.dev cache and the frecency database, so callers that
+/// never create the state directory simply skip the check.
+fn cache_path() -> Option<PathBuf> {
+    let root = std::env::var_os("HARNESS_STATE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".harness"))
+        })?;
+    Some(root.join("update-check.json"))
+}
+
+/// A previous release check, persisted so startup never waits on GitHub.
+#[derive(Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+struct CachedCheck {
+    /// Unix seconds at which the API answered.
+    checked_at: u64,
+    latest_tag: String,
+}
+
+fn read_cache(path: &Path) -> Option<CachedCheck> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn cache_is_fresh(cached: &CachedCheck, now: u64) -> bool {
+    now.saturating_sub(cached.checked_at) < CHECK_INTERVAL.as_secs()
+}
+
+/// Write via a sibling temp file and rename: several `harness` processes can
+/// start at once, and a process exiting mid-write must not leave a truncated
+/// cache that silently disables update checks until it is deleted.
+fn write_cache(path: &Path, cached: &CachedCheck) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let bytes = serde_json::to_vec(cached).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The update notice from the last check, without touching the network.
+/// Startup stays offline; [`spawn_refresh`] fills this in for the next launch.
+pub(crate) fn cached_notice() -> Option<String> {
+    let cached = read_cache(&cache_path()?)?;
+    update_notice(env!("CARGO_PKG_VERSION"), &cached.latest_tag)
+}
+
+/// Re-check the latest release in the background when the cache has expired,
+/// calling `notify` only when the notice actually changes (a fresh "new
+/// version" line, not a repeat) so a running session can show it live.
+///
+/// `current` is what [`cached_notice`] returned at startup. The task is
+/// fire-and-forget: a process that exits first merely loses the check.
+pub(crate) fn spawn_refresh(current: Option<String>, notify: impl FnOnce(String) + Send + 'static) {
+    let Some(path) = cache_path() else {
+        return;
+    };
+    if let Some(cached) = read_cache(&path)
+        && cache_is_fresh(&cached, unix_now())
+    {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let Ok(release) = latest_release().await else {
+            // Offline, rate-limited, or GitHub is down: keep any previous cache
+            // so an existing notice survives, and retry on a later launch.
+            return;
+        };
+        let refreshed = CachedCheck {
+            checked_at: unix_now(),
+            latest_tag: release.tag_name.clone(),
+        };
+        if write_cache(&path, &refreshed).is_err() {
+            tracing::debug!("could not persist the update check");
+        }
+        if let Some(notice) = update_notice(env!("CARGO_PKG_VERSION"), &release.tag_name)
+            && Some(&notice) != current.as_ref()
+        {
+            notify(notice);
+        }
+    });
+}
+
 fn current_host_target() -> Option<&'static str> {
     host_target(std::env::consts::OS, std::env::consts::ARCH)
 }
@@ -71,15 +175,6 @@ async fn latest_release() -> Result<Release> {
         .json()
         .await
         .context("parse GitHub's latest release response")
-}
-
-/// Check GitHub without making startup failure depend on network availability.
-pub(crate) async fn check_latest() -> Option<String> {
-    let result = tokio::time::timeout(Duration::from_secs(2), latest_release()).await;
-    let Ok(Ok(release)) = result else {
-        return None;
-    };
-    update_notice(env!("CARGO_PKG_VERSION"), &release.tag_name)
 }
 
 /// Install the latest official release for this host, after validating its
@@ -358,5 +453,49 @@ mod tests {
         );
         assert!(checksum_for("bad  harness-v1-x.tar.gz", "harness-v1-x.tar.gz").is_err());
         assert!(checksum_for(&format!("{sums}{sums}"), "harness-v1-x.tar.gz").is_err());
+    }
+
+    #[test]
+    fn cached_checks_are_fresh_for_one_interval_only() {
+        let cached = CachedCheck {
+            checked_at: 1_000,
+            latest_tag: "v0.5.5".into(),
+        };
+        assert!(cache_is_fresh(&cached, 1_000));
+        assert!(cache_is_fresh(
+            &cached,
+            1_000 + CHECK_INTERVAL.as_secs() - 1
+        ));
+        assert!(!cache_is_fresh(&cached, 1_000 + CHECK_INTERVAL.as_secs()));
+        // A clock that moved backwards must not pin the cache forever.
+        assert!(cache_is_fresh(&cached, 10));
+    }
+
+    #[test]
+    fn cache_round_trips_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("update-check.json");
+        assert_eq!(read_cache(&path), None);
+        let cached = CachedCheck {
+            checked_at: 42,
+            latest_tag: "v9.9.9".into(),
+        };
+        write_cache(&path, &cached).unwrap();
+        let loaded = read_cache(&path).unwrap();
+        assert_eq!(loaded.checked_at, 42);
+        assert_eq!(loaded.latest_tag, "v9.9.9");
+        // No temp file is left behind by the atomic rename.
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn corrupt_cache_reads_as_absent_instead_of_failing_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-check.json");
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(read_cache(&path), None);
     }
 }

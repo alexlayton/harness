@@ -433,7 +433,16 @@ async fn run_application(
 
     // Construct the terminal before assembling the agent or claiming the
     // Herdr TUI pane, so setup errors leave neither running MCPs nor a report.
-    let update_notice = update::check_latest().await;
+    // The notice comes from the last cached check; a refresh runs in the
+    // background and reports a *changed* notice live, so startup never waits
+    // on GitHub (which used to cost a DNS + TLS round trip per launch).
+    let update_notice = update::cached_notice();
+    update::spawn_refresh(update_notice.clone(), {
+        let ui_event_tx = ui_event_tx.clone();
+        move |notice| {
+            let _ = ui_event_tx.try_send(tui::UiEvent::Notice(notice));
+        }
+    });
     let reload_root = workspace_root.clone();
     let mut ui = CrossTerm::new(
         &config.model,
