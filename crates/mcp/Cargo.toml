@@ -19,7 +19,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rmcp = { version = "3.1.4", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sse-stream = "0.2.4"
+sse-stream = "0.3.0"
 thiserror = "2"
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-util = { version = "0.7", features = ["codec"] }
