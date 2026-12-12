@@ -12,7 +12,9 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream::BoxStream};
 use http::{HeaderName, HeaderValue};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
-use rmcp::model::{ClientJsonRpcMessage, JsonRpcMessage, ServerJsonRpcMessage};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+};
 use rmcp::transport::common::http_header::{
     EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
     JSON_MIME_TYPE,
@@ -145,6 +147,58 @@ fn strip_url(error: HttpError) -> HttpError {
         StreamableHttpError::Client(error) => client_error(error),
         other => other,
     }
+}
+
+/// Convert a sessionless `server/discover` rejection into a correlated
+/// JSON-RPC error so rmcp's Auto lifecycle can classify it and fall back to
+/// legacy `initialize` on the same transport.
+///
+/// Mirrors rmcp's private `legacy_discover_response`, which its own reqwest
+/// client applies but a custom `StreamableHttpClient` must reimplement. Legacy
+/// servers reject any sessionless non-`initialize` request in middleware that
+/// cannot echo the request id (the Python SDK sends the literal
+/// `"server-error"`), so without re-correlation the lifecycle discards the
+/// error as uncorrelated and the connection fails instead of falling back.
+///
+/// The response session id is dropped on purpose: such servers mint a fresh
+/// `Mcp-Session-Id` even on the rejection, and it must not be attached to the
+/// follow-up `initialize`. Authentication failures and server errors keep
+/// their original paths.
+fn legacy_discover_response(
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Option<StreamableHttpPostResponse> {
+    if session_was_attached
+        || !status.is_client_error()
+        || matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        )
+    {
+        return None;
+    }
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    if !matches!(request.request, ClientRequest::DiscoverRequest(_)) {
+        return None;
+    }
+    let error = match serde_json::from_slice::<ServerJsonRpcMessage>(body) {
+        Ok(JsonRpcMessage::Error(error)) => error.error,
+        _ => ErrorData::invalid_request(
+            format!(
+                "server/discover rejected with HTTP {status}: {}",
+                excerpt(body)
+            ),
+            None,
+        ),
+    };
+    Some(StreamableHttpPostResponse::Json(
+        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
+        None,
+    ))
 }
 
 fn excerpt(body: &[u8]) -> String {
@@ -326,6 +380,13 @@ impl StreamableHttpClient for BoundedHttpClient {
                     )));
                 }
             };
+            // Must precede the JSON-RPC branch below, which would forward a
+            // discover rejection with an id the lifecycle cannot correlate.
+            if let Some(response) =
+                legacy_discover_response(&message, session_was_attached, status, &body)
+            {
+                return Ok(response);
+            }
             // Non-success responses may carry a JSON-RPC error that should
             // reach the caller as a protocol error.
             if is_json
@@ -544,6 +605,79 @@ mod tests {
                 "{status}: {error}"
             );
             server.abort();
+        }
+    }
+
+    /// The Python MCP SDK rejects a sessionless non-`initialize` request from
+    /// middleware that sends the literal `"server-error"` id plus a fresh
+    /// `Mcp-Session-Id`. The rejection must reach the lifecycle correlated to
+    /// the request id, with no session attached, so Auto mode can fall back to
+    /// legacy `initialize` instead of failing as an uncorrelated response.
+    #[tokio::test]
+    async fn sessionless_discover_rejection_is_recorrelated() {
+        use rmcp::model::{ClientRequest, DiscoverRequest, ErrorCode, RequestId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const BODY: &str = "{\"jsonrpc\":\"2.0\",\"id\":\"server-error\",\"error\":{\"code\":-32600,\"message\":\"Bad Request: Missing session ID\"}}";
+
+        async fn serve_once(
+            client: &BoundedHttpClient,
+            message: ClientJsonRpcMessage,
+        ) -> StreamableHttpPostResponse {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let head = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nmcp-session-id: fresh-session\r\nconnection: close\r\n\r\n{BODY}",
+                    BODY.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+            });
+            let response = client
+                .post_message(
+                    format!("http://{address}/mcp").into(),
+                    message,
+                    None,
+                    None,
+                    HashMap::new(),
+                )
+                .await
+                .expect("transport-level success");
+            server.abort();
+            response
+        }
+
+        let client = BoundedHttpClient::new(1 << 20).unwrap();
+        let id = RequestId::Number(7);
+        let discover = ClientJsonRpcMessage::request(
+            ClientRequest::DiscoverRequest(DiscoverRequest::default()),
+            id.clone(),
+        );
+        match serve_once(&client, discover).await {
+            StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(error), session) => {
+                assert_eq!(error.id, Some(id));
+                assert_eq!(error.error.code, ErrorCode::INVALID_REQUEST);
+                assert!(error.error.message.contains("Missing session ID"));
+                assert_eq!(session, None, "a rejection session must not be reused");
+            }
+            other => panic!("expected a correlated JSON-RPC error, got {other:?}"),
+        }
+
+        // Any other rejected request keeps the server's own id; only a
+        // `server/discover` probe may be rewritten.
+        use rmcp::model::PingRequest;
+        let ping = ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::Number(8),
+        );
+        match serve_once(&client, ping).await {
+            StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(error), _) => {
+                assert_eq!(error.id, Some(RequestId::String("server-error".into())));
+            }
+            other => panic!("expected the server's error to pass through, got {other:?}"),
         }
     }
 
