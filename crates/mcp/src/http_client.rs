@@ -42,6 +42,11 @@ impl BoundedHttpClient {
     /// Match rmcp's default client: no idle pooling and no redirects, so
     /// custom headers (often credentials) are never replayed to another host.
     pub(crate) fn new(max_body_bytes: usize) -> Result<Self, reqwest::Error> {
+        // MCP servers can be started before any other client exists (ACP runs
+        // before the TUI and headless paths install anything), so this crate
+        // owns its own guard. `install_default` only errors when a provider is
+        // already installed, which is exactly the case to ignore.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let inner = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())

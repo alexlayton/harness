@@ -11,7 +11,11 @@ async-trait = "0.1"
 bytes = "1"
 futures-util = "0.3"
 http = "1"
-reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "stream"] }
+# `rustls-no-provider`, not `rustls`: the latter hard-wires aws-lc-rs (a large
+# C/asm build) into the whole binary. The process uses the `ring` provider,
+# installed in `BoundedHttpClient::new` before any client is built.
+reqwest = { version = "0.13.2", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rmcp = { version = "3.1.4", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
