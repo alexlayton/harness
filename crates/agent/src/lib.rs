@@ -6,6 +6,7 @@ pub mod images;
 pub mod prompt;
 pub mod secrets;
 pub mod subagent;
+pub mod subagent_models;
 
 pub use agent::{
     Agent, AgentEvent, CompactionReason, InputMessage, PrewalkChange, PrewalkSettings,
@@ -13,3 +14,4 @@ pub use agent::{
     SessionSnapshotEntry, StreamRecovery, SubagentLimits, TurnError, VisionTarget,
     spawn_model_list,
 };
+pub use subagent_models::{ProviderDirectory, ProviderEntry, SubagentModelSettings};

@@ -1535,6 +1535,7 @@ async fn spawn_agent(
     .with_reasoning_summary(state.config.reasoning_summary.unwrap_or_default())
     .with_compaction(state.config.compaction.clone())
     .with_subagents(state.config.subagents, false)
+    .with_subagent_models(state.config.subagent_model_settings())
     .with_mcp_servers(mcp_servers)
     .with_project_context(project_context)
     .with_session(store, session)

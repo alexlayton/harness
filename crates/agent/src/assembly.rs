@@ -60,6 +60,7 @@ pub struct AgentBuilder {
     codemode: Option<Vec<String>>,
     prewalk: PrewalkSettings,
     vision: Option<crate::VisionTarget>,
+    subagent_models: Option<crate::SubagentModelSettings>,
 }
 
 impl AgentBuilder {
@@ -90,6 +91,7 @@ impl AgentBuilder {
             codemode: None,
             prewalk: PrewalkSettings::default(),
             vision: None,
+            subagent_models: None,
         }
     }
 
@@ -127,6 +129,14 @@ impl AgentBuilder {
     pub fn with_subagents(mut self, policy: SubagentPolicy, rtk: bool) -> Self {
         self.subagents = policy;
         self.rtk = rtk;
+        self
+    }
+
+    /// Let subagents run on other providers and models. Without this,
+    /// delegations can still name a model, but only from the parent's
+    /// provider. The `models` tool is registered alongside `subagent`.
+    pub fn with_subagent_models(mut self, settings: crate::SubagentModelSettings) -> Self {
+        self.subagent_models = Some(settings);
         self
     }
 
@@ -280,10 +290,17 @@ impl AgentBuilder {
             if let Some(gate) = execution_gate {
                 runner = runner.with_execution_gate(gate);
             }
+            runner = runner.with_model_settings(
+                self.subagent_models.take().unwrap_or_default(),
+                self.provider_factory.clone(),
+            );
             let runner = Arc::new(runner);
             self.tools
                 .register_subagent(runner.clone())
                 .context("register subagent tool")?;
+            self.tools
+                .register_models(runner.clone())
+                .context("register models tool")?;
             Some(runner)
         } else {
             None

@@ -6,6 +6,7 @@ pub mod file_mutation;
 mod find;
 mod grep;
 pub mod image;
+mod models;
 mod multigrep;
 mod outline;
 #[cfg(target_os = "linux")]
@@ -26,6 +27,7 @@ pub use context_files::{
 pub use edit::EditTool;
 pub use find::{FileSearchIndex, FindConfig, FindTool, default_frecency_dir};
 pub use grep::GrepTool;
+pub use models::{MODELS_TOOL_NAME, ModelCatalog, ModelsTool};
 pub use multigrep::MultiGrepTool;
 pub use outline::OutlineTool;
 pub use python::PythonTool;
@@ -38,7 +40,9 @@ pub use skills::{
     Skill, SkillCatalog, SkillDiagnostic, SkillEntry, SkillMode, SkillSeverity, discover,
     expand_tilde, format_skills_prompt, load_skills_from_dir, parse_frontmatter,
 };
-pub use subagent::{SUBAGENT_TOOL_NAME, SubagentMode, SubagentRunner, SubagentTool};
+pub use subagent::{
+    SUBAGENT_TOOL_NAME, SubagentMode, SubagentRequest, SubagentRunner, SubagentTool,
+};
 pub use write::WriteTool;
 
 use crate::vfs::WorkspaceFs;
@@ -691,15 +695,17 @@ pub fn call_summary(name: &str, args: &Value) -> String {
                 None => format!("multigrep {count} patterns"),
             }
         }
+        "models" => models::summary(
+            args.get("provider").and_then(Value::as_str),
+            args.get("query").and_then(Value::as_str),
+        ),
         "subagent" => {
             // Same helper the tool uses for its live summary, so previews
             // never diverge between dispatch time and snapshot replay.
-            let (description, prompt, _mode) = subagent::parse_args(args).unwrap_or((
-                None,
-                None,
-                Ok(subagent::SubagentMode::ReadOnly),
-            ));
-            format!("subagent: {}", subagent::preview(description, prompt))
+            match subagent::parse_args(args) {
+                Ok(parsed) => format!("subagent: {}", subagent::preview_with_model(&parsed)),
+                Err(_) => format!("subagent: {}", subagent::preview(None, None)),
+            }
         }
         _ => name.to_owned(),
     }

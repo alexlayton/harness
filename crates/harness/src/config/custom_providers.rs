@@ -63,6 +63,20 @@ pub enum CustomProviderKind {
 pub type CustomProviders = Arc<BTreeMap<String, CustomProviderConfig>>;
 
 impl CustomProviderConfig {
+    /// Environment variables this provider needs that are unset or blank,
+    /// using the same rule as construction, so a caller can tell whether
+    /// building it would fail before trying.
+    pub(crate) fn missing_env_vars(&self) -> Vec<&str> {
+        self.api_key_env
+            .iter()
+            .chain(self.env_headers.values())
+            .map(String::as_str)
+            .filter(|variable| {
+                std::env::var(variable).map_or(true, |value| value.trim().is_empty())
+            })
+            .collect()
+    }
+
     /// Check everything that does not need the environment, so mistakes fail
     /// at load time instead of on the first request.
     pub(super) fn validate(&self, name: &str) -> Result<()> {

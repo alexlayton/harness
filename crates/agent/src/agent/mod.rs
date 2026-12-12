@@ -2398,11 +2398,10 @@ done
     impl tools::SubagentRunner for CountingRunner {
         async fn run(
             &self,
-            description: &str,
-            _prompt: &str,
-            mode: tools::SubagentMode,
+            request: tools::SubagentRequest<'_>,
             _cancel: CancellationToken,
         ) -> Result<String, String> {
+            let (description, mode) = (request.description, request.mode);
             let previous = self.current.fetch_add(1, Ordering::SeqCst);
             self.max.fetch_max(previous + 1, Ordering::SeqCst);
             let _guard = InFlightGuard(&self.current);

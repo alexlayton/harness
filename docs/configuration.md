@@ -250,9 +250,9 @@ tools = ["read", "find", "grep", "outline"]
 ```
 
 Use the registered, namespaced names for MCP tools. Unknown or excluded names
-stop startup with an error. `bash`, `python`, `subagent`, and `codemode` cannot
-be selected. `bash` and `subagent` stay available as normal model calls when
-registered. Codemode replaces the standalone `python` tool: its definition and
+stop startup with an error. `bash`, `python`, `subagent`, `models`, and
+`codemode` cannot be selected. `bash`, `subagent`, and `models` stay available
+as normal model calls when registered. Codemode replaces the standalone `python` tool: its definition and
 prompt guidance are hidden, and calculations run directly in `codemode` without
 calling any tools. With codemode disabled, `python` remains available normally.
 Other tools not in an explicit selection also remain normal model calls.
@@ -538,6 +538,44 @@ Subagents do not receive external MCP tools and cannot create more subagents.
 Read-only children receive exactly `read`, `outline`, `find`, `grep`, and `multigrep`;
 workspace children receive the normal built-ins. Exclusion from the registry
 is the enforcement, not prompt wording.
+
+### Subagent models
+
+Subagents run on the parent's model unless a delegation names another one
+("spin up 3 deepseeks to …"). The `models` tool lists the providers this
+machine can reach (an API key in the environment, a stored login, or a
+`[providers.<name>]` endpoint whose `api_key_env` and `env_headers` variables
+are set) and their models, and explains how a request resolves:
+
+- A family name picks its newest version: `opus` is the newest Opus, `opus 4`
+  the newest 4.x. An exact id, such as `claude-opus-4-5`, is never upgraded,
+  but other providers offering the same model under their own spelling still
+  compete for it. A dated snapshot id stays on the provider that lists it.
+- The plainest matching line wins: `gpt` means `gpt-5.5`, not `gpt-5.5-mini`.
+  When a variant is newer than the plain line, or several lines match
+  equally (`claude`), the request is ambiguous.
+- `provider:model` limits the search to one provider. Aliases such as
+  `claude:` and `codex:` work.
+- When several providers offer the newest match, the first one listed in
+  `preferred_providers` wins. If that list is empty, the parent's provider
+  wins. If neither applies (the list names none of them, or the parent's
+  provider does not offer the model), the agent asks you.
+
+An ambiguous request fails before any request is sent. The error lists the
+candidates, and the agent asks you which one to use instead of choosing for
+you. The report starts with `[model: provider:id]`, so the parent knows which
+model answered.
+
+```toml
+[subagents]
+# Model for delegations that name none; unset follows the parent's model.
+model = "opencode-go:deepseek"
+# Tie-break order when several providers offer a requested model.
+preferred_providers = ["anthropic-claude", "github-copilot"]
+```
+
+The `[subagents]` table is read at startup. `/reload` reports a change to it
+as needing a restart.
 
 ## MCP servers
 
