@@ -1369,7 +1369,17 @@ mod tests {
     #[derive(Clone, Default)]
     struct HttpFixture;
 
-    impl rmcp::ServerHandler for HttpFixture {}
+    impl rmcp::ServerHandler for HttpFixture {
+        // rmcp 3.13 rejects methods a server did not advertise (#1446), so the
+        // fixture must claim `tools` for the `tools/list` the runtime issues.
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+    }
 
     async fn connect_http_fixture(json_response: bool, server_count: usize) {
         use rmcp::transport::streamable_http_server::{
