@@ -31,11 +31,13 @@ current process:
 harness --provider openrouter --model openai/<model> --reasoning-effort high
 ```
 
-Reasoning accepts `auto`, `off`, `minimal`, `low`, `medium`, `high`, and
-`maximum`. `auto` preserves the provider/model default. Named effort is a
-portable preference: supported models translate it to their native control,
-while providers may reject levels unavailable for a selected model. The TUI
-`/reasoning` command displays or changes the active value and persists changes.
+Reasoning accepts `auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
+and `max` (`maximum` is an alias for `max`). `auto` preserves the
+provider/model default. A named level is sent as the model's own level; a
+saved level the active model does not offer is fitted to the nearest one it
+does, with a notice (see [Reasoning effort](providers.md#reasoning-effort)).
+The TUI `/reasoning` command displays or changes the active value, suggests
+only the active model's levels, and persists changes.
 
 `reasoning_summary` controls the reasoning summaries that OpenAI Responses and
 Codex models stream back. It accepts `auto`, `concise`, `detailed`, and `none`.
@@ -820,7 +822,7 @@ harness acp --provider openai-codex
 | `login <provider>` | Authenticate with an OAuth provider. |
 | `--provider <provider>` | Override the configured provider. |
 | `--model <model>` | Override the configured model. |
-| `--reasoning-effort <level>` | Override reasoning (`auto`, `off`, `minimal`, `low`, `medium`, `high`, or `maximum`). |
+| `--reasoning-effort <level>` | Override reasoning (`auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`). |
 | `--prewalk[=BOOL]` | Arm (or with `=false`, suppress) [prewalk](#prewalk) for the startup conversation, also when resumed. |
 | `--prewalk-model <model>` | Override the prewalk target for this process and arm the startup conversation. |
 | `--prewalk-reasoning-effort <level>` | Override the reasoning effort that prewalk hands off with. |
