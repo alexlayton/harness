@@ -146,6 +146,18 @@ impl ReasoningEffort {
         levels
     }
 
+    /// Levels from a model's catalogue effort list, or `None` when the
+    /// catalogue has no effort metadata (no entry or an empty list) and the
+    /// caller should fall back to its own default. A list naming only
+    /// non-effort values such as `none` yields `Some(vec![])`: the model
+    /// explicitly offers no adjustable effort, which must not be mistaken
+    /// for missing data.
+    pub fn parse_listed<S: AsRef<str>>(listed: Option<&[S]>) -> Option<Vec<Self>> {
+        listed
+            .filter(|listed| !listed.is_empty())
+            .map(Self::parse_levels)
+    }
+
     /// The supported level closest to `self`: itself when offered, else the
     /// next weaker one (asking for less is the cheaper surprise), else the
     /// weakest stronger one. `None` when `supported` is empty.
@@ -532,6 +544,17 @@ mod reasoning_tests {
         assert_eq!(
             ReasoningEffort::parse_levels(&["max", "none", "high", "max", "bogus"]),
             [ReasoningEffort::High, ReasoningEffort::Maximum]
+        );
+    }
+
+    #[test]
+    fn explicit_no_effort_lists_are_not_missing_metadata() {
+        assert_eq!(ReasoningEffort::parse_listed::<&str>(None), None);
+        assert_eq!(ReasoningEffort::parse_listed::<&str>(Some(&[])), None);
+        assert_eq!(ReasoningEffort::parse_listed(Some(&["none"])), Some(vec![]));
+        assert_eq!(
+            ReasoningEffort::parse_listed(Some(&["none", "high"])),
+            Some(vec![ReasoningEffort::High])
         );
     }
 

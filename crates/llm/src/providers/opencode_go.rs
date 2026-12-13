@@ -180,13 +180,14 @@ impl Provider for OpenCodeGoProvider {
 /// OpenCode does: levels differ per model (DeepSeek V4 Pro takes only
 /// `high`/`max`), and Chat models take them as a top-level
 /// `reasoning_effort`. Messages models get no portable effort here, and an
-/// uncatalogued Chat model gets none rather than a guess the backend would
-/// reject; an uncatalogued Responses model passes every level through.
+/// Chat model without catalogue levels gets none rather than a guess the backend
+/// would reject; a Responses model without them passes every level through.
 fn efforts_for(dialect: Dialect, listed: Option<&[String]>) -> Option<Vec<ReasoningEffort>> {
-    match (dialect, listed) {
-        (Dialect::Messages, _) | (Dialect::Chat, None) => Some(Vec::new()),
-        (Dialect::Responses, None) => None,
-        (_, Some(listed)) => Some(ReasoningEffort::parse_levels(listed)),
+    let listed = ReasoningEffort::parse_listed(listed);
+    match dialect {
+        Dialect::Messages => Some(Vec::new()),
+        Dialect::Chat => Some(listed.unwrap_or_default()),
+        Dialect::Responses => listed,
     }
 }
 
@@ -293,6 +294,11 @@ mod tests {
         assert_eq!(efforts_for(Dialect::Chat, Some(&[])), Some(vec![]));
         assert_eq!(efforts_for(Dialect::Chat, None), Some(vec![]));
         assert_eq!(efforts_for(Dialect::Responses, None), None);
+        assert_eq!(efforts_for(Dialect::Responses, Some(&[])), None);
+        assert_eq!(
+            efforts_for(Dialect::Responses, Some(&listed(&["none"]))),
+            Some(vec![])
+        );
         assert_eq!(
             efforts_for(Dialect::Messages, Some(&listed(&["low", "xhigh"]))),
             Some(vec![])

@@ -133,12 +133,7 @@ impl OpenAiCodexProvider {
 /// levels up to `xhigh` that every Codex model has accepted (newer models
 /// add `max`, which only the catalogue can confirm).
 fn codex_efforts(listed: Option<&[String]>) -> Vec<ReasoningEffort> {
-    let listed = ReasoningEffort::parse_levels(listed.unwrap_or_default());
-    if listed.is_empty() {
-        ReasoningEffort::ALL[..5].to_vec()
-    } else {
-        listed
-    }
+    ReasoningEffort::parse_listed(listed).unwrap_or_else(|| ReasoningEffort::ALL[..5].to_vec())
 }
 
 #[async_trait::async_trait]
@@ -354,6 +349,12 @@ mod tests {
         );
         // Uncatalogued models keep the historical ceiling: `max` fits to `xhigh`.
         assert_eq!(codex_efforts(None), [Minimal, Low, Medium, High, ExtraHigh]);
+        assert_eq!(
+            codex_efforts(Some(&[])),
+            [Minimal, Low, Medium, High, ExtraHigh]
+        );
+        // A model listing only `none` offers no effort; it is not missing data.
+        assert_eq!(codex_efforts(Some(&["none".into()])), []);
     }
 
     #[test]

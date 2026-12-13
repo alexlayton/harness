@@ -71,13 +71,12 @@ fn adaptive_effort_fits_the_models_levels() {
     use crate::ReasoningEffort::*;
     use crate::providers::anthropic_subscription::adaptive_efforts;
     assert_eq!(
-        adaptive_efforts(vec![Low, Medium, High, ExtraHigh, Maximum], false),
+        adaptive_efforts(Some(vec![Low, Medium, High, ExtraHigh, Maximum]), false),
         [Low, Medium, High, ExtraHigh]
     );
-    assert_eq!(
-        adaptive_efforts(Vec::new(), true),
-        [Low, Medium, High, Maximum]
-    );
+    assert_eq!(adaptive_efforts(None, true), [Low, Medium, High, Maximum]);
+    // An explicit no-effort list is not missing metadata.
+    assert_eq!(adaptive_efforts(Some(Vec::new()), true), []);
 }
 
 #[test]

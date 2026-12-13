@@ -87,23 +87,24 @@ pub(crate) fn model_efforts(id: &str) -> Option<Vec<ReasoningEffort>> {
         return Some(ReasoningEffort::ALL.to_vec());
     }
     let listed = crate::catalog::remote_model(crate::catalog::ANTHROPIC_SUBSCRIPTION, id)
-        .map(|remote| ReasoningEffort::parse_levels(&remote.efforts))
-        .unwrap_or_default();
+        .and_then(|remote| ReasoningEffort::parse_listed(Some(&remote.efforts)));
     Some(adaptive_efforts(listed, max_effort))
 }
 
+/// `listed` is `None` without catalogue effort metadata, which falls back to
+/// the built-in levels; an explicit empty list stays empty.
 pub(crate) fn adaptive_efforts(
-    mut listed: Vec<ReasoningEffort>,
+    listed: Option<Vec<ReasoningEffort>>,
     max_effort: bool,
 ) -> Vec<ReasoningEffort> {
-    if listed.is_empty() {
-        listed = vec![
+    let mut listed = listed.unwrap_or_else(|| {
+        vec![
             ReasoningEffort::Low,
             ReasoningEffort::Medium,
             ReasoningEffort::High,
             ReasoningEffort::Maximum,
-        ];
-    }
+        ]
+    });
     listed.retain(|effort| max_effort || *effort != ReasoningEffort::Maximum);
     listed
 }

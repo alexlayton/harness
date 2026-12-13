@@ -559,14 +559,10 @@ fn route_efforts(route: ModelRoute, listed: Option<&[String]>) -> Option<Vec<Rea
     }
     match route.dialect {
         Dialect::OpenAiChatCompletions => Some(Vec::new()),
-        Dialect::OpenAiResponses => {
-            let listed = ReasoningEffort::parse_levels(listed.unwrap_or_default());
-            Some(if listed.is_empty() {
-                ReasoningEffort::ALL[..5].to_vec()
-            } else {
-                listed
-            })
-        }
+        Dialect::OpenAiResponses => Some(
+            ReasoningEffort::parse_listed(listed)
+                .unwrap_or_else(|| ReasoningEffort::ALL[..5].to_vec()),
+        ),
         Dialect::AnthropicMessages => None,
     }
 }
@@ -985,6 +981,13 @@ mod tests {
         assert_eq!(
             route_efforts(route(Dialect::OpenAiResponses, true), None),
             Some(vec![Minimal, Low, Medium, High, ExtraHigh])
+        );
+        assert_eq!(
+            route_efforts(
+                route(Dialect::OpenAiResponses, true),
+                Some(&["none".into()])
+            ),
+            Some(vec![])
         );
         assert_eq!(
             route_efforts(route(Dialect::OpenAiChatCompletions, true), None),
