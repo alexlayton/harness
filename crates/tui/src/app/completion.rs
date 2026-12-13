@@ -87,7 +87,7 @@ impl CrossTerm {
                 .map(|candidate| candidate.value.clone())
         });
         let cursor_col = self.cursor_char_col();
-        let Some(result) = commands::candidates_at_cursor(
+        let Some(mut result) = commands::candidates_at_cursor(
             &self.input,
             cursor_col,
             &self.providers,
@@ -99,6 +99,7 @@ impl CrossTerm {
             self.close_completion();
             return;
         };
+        commands::narrow_reasoning_candidates(&mut result, self.reasoning_levels.as_deref());
 
         // Path arguments scan the filesystem on a debounced task. Do not
         // cancel first: `request_path_completion` keeps the current scan and

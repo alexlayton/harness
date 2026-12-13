@@ -87,7 +87,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/reasoning",
         description: "Set model reasoning effort",
-        usage: "/reasoning [auto|off|minimal|low|medium|high|maximum]",
+        usage: "/reasoning [auto|off|minimal|low|medium|high|xhigh|max]",
         argument_kind: ArgumentKind::Reasoning,
     },
     CommandSpec {
@@ -105,7 +105,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/prewalk-reasoning",
         description: "Set the reasoning effort that prewalk hands off with",
-        usage: "/prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|maximum]",
+        usage: "/prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|xhigh|max]",
         argument_kind: ArgumentKind::PrewalkReasoning,
     },
     CommandSpec {
@@ -138,8 +138,46 @@ pub const COMMANDS: &[CommandSpec] = &[
 pub const PREWALK_INHERIT: &str = "inherit";
 
 /// Canonical portable reasoning policies, in suggestion order.
-pub const REASONING_LEVELS: &[&str] =
-    &["auto", "off", "minimal", "low", "medium", "high", "maximum"];
+pub const REASONING_LEVELS: &[&str] = &[
+    "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+/// The canonical spelling of a typed reasoning level, accepting the legacy
+/// `maximum` alias for `max`.
+fn canonical_reasoning(level: &str) -> Option<&'static str> {
+    if level.eq_ignore_ascii_case("maximum") {
+        return Some("max");
+    }
+    REASONING_LEVELS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(level))
+        .copied()
+}
+
+/// The reasoning choices to offer for the active model: `auto`, `off`, and
+/// the model's own levels, or every level when they are unknown.
+pub fn reasoning_choices(levels: Option<&[String]>) -> Vec<&'static str> {
+    REASONING_LEVELS
+        .iter()
+        .copied()
+        .filter(|level| {
+            matches!(*level, "auto" | "off")
+                || levels.is_none_or(|levels| levels.iter().any(|offered| offered == level))
+        })
+        .collect()
+}
+
+/// Keep only the reasoning candidates the active model offers. Only
+/// `/reasoning` is narrowed: `/prewalk-reasoning` applies to the prewalk
+/// target, whose levels the TUI does not know.
+pub fn narrow_reasoning_candidates(result: &mut CompletionResult, levels: Option<&[String]>) {
+    if result.context.target == CompletionTarget::Argument(ArgumentKind::Reasoning) {
+        let choices = reasoning_choices(levels);
+        result
+            .candidates
+            .retain(|candidate| choices.contains(&candidate.value.as_str()));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateKind {
@@ -329,14 +367,12 @@ pub fn parse_command(text: &str) -> Result<ParsedCommand, String> {
         }
         "/reasoning" => {
             let values = words.collect::<Vec<_>>();
-            let usage = "usage: /reasoning [auto|off|minimal|low|medium|high|maximum]";
+            let usage = "usage: /reasoning [auto|off|minimal|low|medium|high|xhigh|max]";
             match values.as_slice() {
                 [] => Ok(ParsedCommand::SetReasoning { level: None }),
-                [level] => REASONING_LEVELS
-                    .iter()
-                    .find(|candidate| candidate.eq_ignore_ascii_case(level))
+                [level] => canonical_reasoning(level)
                     .map(|level| ParsedCommand::SetReasoning {
-                        level: Some((*level).to_owned()),
+                        level: Some(level.to_owned()),
                     })
                     .ok_or_else(|| usage.to_owned()),
                 _ => Err(usage.to_owned()),
@@ -360,16 +396,18 @@ pub fn parse_command(text: &str) -> Result<ParsedCommand, String> {
         "/prewalk-reasoning" => {
             let values = words.collect::<Vec<_>>();
             let usage =
-                "usage: /prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|maximum]";
+                "usage: /prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|xhigh|max]";
             match values.as_slice() {
                 [] => Ok(ParsedCommand::SetPrewalkReasoning { level: None }),
-                [level] => std::iter::once(&PREWALK_INHERIT)
-                    .chain(REASONING_LEVELS)
-                    .find(|candidate| candidate.eq_ignore_ascii_case(level))
-                    .map(|level| ParsedCommand::SetPrewalkReasoning {
-                        level: Some((*level).to_owned()),
-                    })
-                    .ok_or_else(|| usage.to_owned()),
+                [level] => (if level.eq_ignore_ascii_case(PREWALK_INHERIT) {
+                    Some(PREWALK_INHERIT)
+                } else {
+                    canonical_reasoning(level)
+                })
+                .map(|level| ParsedCommand::SetPrewalkReasoning {
+                    level: Some(level.to_owned()),
+                })
+                .ok_or_else(|| usage.to_owned()),
                 _ => Err(usage.to_owned()),
             }
         }
@@ -735,7 +773,8 @@ fn reasoning_candidates(query: &str) -> Vec<Candidate> {
                 "low" => "Use low reasoning effort",
                 "medium" => "Use medium reasoning effort",
                 "high" => "Use high reasoning effort",
-                "maximum" => "Use the highest available effort",
+                "xhigh" => "Use extra-high reasoning effort",
+                "max" => "Use the highest available effort",
                 _ => "Reasoning effort",
             }
             .to_owned(),
@@ -1155,6 +1194,42 @@ mod tests {
         let high = candidates("/reasoning hi", &providers(), &lists, "opencode-go");
         assert_eq!(high.len(), 1);
         assert_eq!(high[0].value, "high");
+
+        // Only the active model's own levels are offered, plus auto and off.
+        let mut result = candidates_at_cursor(
+            "/reasoning ",
+            11,
+            &providers(),
+            &lists,
+            "opencode-go",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let levels = ["high".to_owned(), "max".to_owned()];
+        narrow_reasoning_candidates(&mut result, Some(&levels));
+        let values = result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.value.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["auto", "off", "high", "max"]);
+        assert_eq!(reasoning_choices(None), REASONING_LEVELS);
+        assert_eq!(reasoning_choices(Some(&[])), ["auto", "off"]);
+        // The prewalk target's levels are unknown, so it is not narrowed.
+        let mut prewalk = candidates_at_cursor(
+            "/prewalk-reasoning ",
+            19,
+            &providers(),
+            &lists,
+            "opencode-go",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let before = prewalk.candidates.len();
+        narrow_reasoning_candidates(&mut prewalk, Some(&levels));
+        assert_eq!(prewalk.candidates.len(), before);
 
         let result =
             candidates_at_cursor("/reas", 5, &providers(), &lists, "opencode-go", &[], &[])
@@ -1592,8 +1667,20 @@ mod tests {
             })
         );
         assert_eq!(
+            parse_command("/reasoning maximum"),
+            Ok(ParsedCommand::SetReasoning {
+                level: Some("max".into())
+            })
+        );
+        assert_eq!(
+            parse_command("/prewalk-reasoning XHIGH"),
+            Ok(ParsedCommand::SetPrewalkReasoning {
+                level: Some("xhigh".into())
+            })
+        );
+        assert_eq!(
             parse_command("/reasoning extreme"),
-            Err("usage: /reasoning [auto|off|minimal|low|medium|high|maximum]".into())
+            Err("usage: /reasoning [auto|off|minimal|low|medium|high|xhigh|max]".into())
         );
         assert_eq!(
             parse_command("/model gpt-5.6-luna"),
