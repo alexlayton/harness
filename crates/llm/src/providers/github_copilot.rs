@@ -7,6 +7,7 @@
 use crate::dialects::anthropic::{AnthropicMessagesClient, ThinkingRequest};
 use crate::dialects::openai_chat::OpenAiChatClient;
 use crate::dialects::openai_responses::OpenAiResponsesClient;
+use crate::provider::fit_reasoning;
 use crate::{
     CompletionRequest, EventStream, LlmError, Message, ModelInfo, Provider, ReasoningEffort,
     ReasoningPolicy, Role,
@@ -533,6 +534,7 @@ fn thinking_request(
         ReasoningEffort::Medium => 10_240,
         // VS Code's default `chat.anthropic.thinking.budgetTokens`.
         ReasoningEffort::High => 16_000,
+        ReasoningEffort::ExtraHigh => 24_000,
         ReasoningEffort::Maximum => 32_000,
     };
     let min = capabilities.min_budget.unwrap_or(1_024);
@@ -546,13 +548,36 @@ fn thinking_request(
     Ok(Some(ThinkingRequest::Budget(budget)))
 }
 
+/// Effort levels a Copilot model offers. Chat models expose none and
+/// Responses models the levels models.dev lists (else the levels up to
+/// `xhigh` that Copilot's GPT models have long accepted). Messages models
+/// return `None`: their thinking capabilities come from the account's
+/// `/models` response, which [`thinking_request`] applies per request.
+fn route_efforts(route: ModelRoute, listed: Option<&[String]>) -> Option<Vec<ReasoningEffort>> {
+    if !route.reasoning_supported {
+        return Some(Vec::new());
+    }
+    match route.dialect {
+        Dialect::OpenAiChatCompletions => Some(Vec::new()),
+        Dialect::OpenAiResponses => {
+            let listed = ReasoningEffort::parse_levels(listed.unwrap_or_default());
+            Some(if listed.is_empty() {
+                ReasoningEffort::ALL[..5].to_vec()
+            } else {
+                listed
+            })
+        }
+        Dialect::AnthropicMessages => None,
+    }
+}
+
 /// The listed effort closest to `effort` (preferring lower on a miss), or
 /// `None` when the model lists none so the server default applies.
 fn nearest_effort(effort: ReasoningEffort, listed: &[String]) -> Option<&'static str> {
     let wanted = match effort {
         ReasoningEffort::Minimal | ReasoningEffort::Low => 0,
         ReasoningEffort::Medium => 1,
-        ReasoningEffort::High | ReasoningEffort::Maximum => 2,
+        ReasoningEffort::High | ReasoningEffort::ExtraHigh | ReasoningEffort::Maximum => 2,
     };
     let available = |index: &usize| listed.iter().any(|e| e == COPILOT_EFFORTS[*index]);
     (0..=wanted)
@@ -821,6 +846,13 @@ impl Provider for GithubCopilotProvider {
         crate::catalog::model_accepts_images(crate::catalog::GITHUB_COPILOT, model).unwrap_or(false)
     }
 
+    fn reasoning_efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        let route = route_for_model(model)?;
+        let listed = crate::catalog::remote_model(crate::catalog::GITHUB_COPILOT, model)
+            .map(|remote| remote.efforts);
+        route_efforts(route, listed.as_deref())
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
         let model = route_for_model(&req.model).ok_or_else(|| {
             LlmError::Parse(format!(
@@ -828,17 +860,11 @@ impl Provider for GithubCopilotProvider {
                 req.model
             ))
         })?;
-        // Messages models validate effort against their thinking
-        // capabilities once the credential is known; Responses models take
-        // it natively.
-        if matches!(req.reasoning, ReasoningPolicy::Effort(_))
-            && model.dialect == Dialect::OpenAiChatCompletions
-        {
-            return Err(LlmError::Parse(format!(
-                "GitHub Copilot model `{}` does not expose portable reasoning effort on its {:?} endpoint; use `auto` or `off`",
-                req.model, model.dialect
-            )));
-        }
+        // Chat models take no effort and Responses models only the levels
+        // they list; Messages models validate effort against their thinking
+        // capabilities once the credential is known.
+        let req = fit_reasoning(req, self.reasoning_efforts(&req.model).as_deref());
+        let req = req.as_ref();
         let credential = self.auth.ensure_valid().await.map_err(auth_error)?;
         match self.stream_with(req, model, credential.clone()).await {
             // An unexpired token can still be revoked server-side. Refresh
@@ -940,6 +966,38 @@ mod tests {
                 Some(ThinkingRequest::Adaptive { effort: Some(wire) })
             );
         }
+    }
+
+    #[test]
+    fn route_efforts_expose_only_what_each_endpoint_takes() {
+        use ReasoningEffort::*;
+        let route = |dialect, reasoning_supported| ModelRoute {
+            dialect,
+            context_length: 0,
+            reasoning_supported,
+            max_tokens: 0,
+        };
+        let listed = ["low", "medium", "high", "xhigh", "max"].map(String::from);
+        assert_eq!(
+            route_efforts(route(Dialect::OpenAiResponses, true), Some(&listed)),
+            Some(vec![Low, Medium, High, ExtraHigh, Maximum])
+        );
+        assert_eq!(
+            route_efforts(route(Dialect::OpenAiResponses, true), None),
+            Some(vec![Minimal, Low, Medium, High, ExtraHigh])
+        );
+        assert_eq!(
+            route_efforts(route(Dialect::OpenAiChatCompletions, true), None),
+            Some(vec![])
+        );
+        assert_eq!(
+            route_efforts(route(Dialect::OpenAiResponses, false), Some(&listed)),
+            Some(vec![])
+        );
+        assert_eq!(
+            route_efforts(route(Dialect::AnthropicMessages, true), Some(&listed)),
+            None
+        );
     }
 
     #[test]

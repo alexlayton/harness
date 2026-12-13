@@ -158,16 +158,14 @@ fn is_transient_error_payload(payload: &serde_json::Value) -> bool {
     })
 }
 
-/// OpenAI-compatible wire spelling for a portable explicit effort.
+/// OpenAI-compatible wire spelling for a portable explicit effort. The
+/// mapping is one-to-one; providers fit the policy to the model's levels
+/// first (for example `max` to `xhigh` on a model without `max`).
 pub(crate) const fn openai_reasoning_effort(
     reasoning: crate::ReasoningPolicy,
 ) -> Option<&'static str> {
     match reasoning {
-        crate::ReasoningPolicy::Effort(crate::ReasoningEffort::Minimal) => Some("minimal"),
-        crate::ReasoningPolicy::Effort(crate::ReasoningEffort::Low) => Some("low"),
-        crate::ReasoningPolicy::Effort(crate::ReasoningEffort::Medium) => Some("medium"),
-        crate::ReasoningPolicy::Effort(crate::ReasoningEffort::High) => Some("high"),
-        crate::ReasoningPolicy::Effort(crate::ReasoningEffort::Maximum) => Some("xhigh"),
+        crate::ReasoningPolicy::Effort(effort) => Some(effort.as_str()),
         crate::ReasoningPolicy::Auto | crate::ReasoningPolicy::Off => None,
     }
 }

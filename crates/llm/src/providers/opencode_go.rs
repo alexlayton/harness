@@ -2,6 +2,7 @@ use crate::dialects::anthropic::AnthropicMessagesClient;
 use crate::dialects::openai_chat::{ChatReasoningFormat, OpenAiChatClient};
 use crate::dialects::openai_responses::OpenAiResponsesClient;
 use crate::http::HttpClient;
+use crate::provider::fit_reasoning;
 use crate::{
     CompletionRequest, EventStream, LlmError, ModelInfo, Provider, ReasoningEffort,
     ReasoningPolicy, SubscriptionUsage, SubscriptionUsageWindow,
@@ -110,25 +111,21 @@ impl Provider for OpenCodeGoProvider {
         crate::catalog::model_accepts_images(crate::catalog::OPENCODE_GO, model).unwrap_or(false)
     }
 
+    fn reasoning_efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        let listed = crate::catalog::remote_model(crate::catalog::OPENCODE_GO, model)
+            .map(|remote| remote.efforts);
+        efforts_for(dialect_for_model(model), listed.as_deref())
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
         let dialect = dialect_for_model(&req.model);
-        let chat_reasoning = match (req.reasoning, dialect) {
-            (ReasoningPolicy::Effort(effort), Dialect::Chat) => {
-                let listed = crate::catalog::remote_model(crate::catalog::OPENCODE_GO, &req.model)
-                    .map(|model| model.efforts);
-                ChatReasoningFormat::ReasoningEffort(chat_reasoning_effort(
-                    &req.model,
-                    effort,
-                    listed.as_deref(),
-                )?)
+        let req = fit_reasoning(req, self.reasoning_efforts(&req.model).as_deref());
+        let req = req.as_ref();
+        let chat_reasoning = match req.reasoning {
+            ReasoningPolicy::Effort(effort) => {
+                ChatReasoningFormat::ReasoningEffort(effort.as_str())
             }
-            (ReasoningPolicy::Effort(_), Dialect::Messages) => {
-                return Err(LlmError::Parse(format!(
-                    "OpenCode Go model `{}` does not expose portable reasoning effort on its Messages endpoint; use `auto` or `off`",
-                    req.model
-                )));
-            }
-            _ => ChatReasoningFormat::None,
+            ReasoningPolicy::Auto | ReasoningPolicy::Off => ChatReasoningFormat::None,
         };
         // Per-request clients carrying the conversation id as a header, so
         // parallel turns from different sessions never share an id. Cheap:
@@ -179,39 +176,18 @@ impl Provider for OpenCodeGoProvider {
     }
 }
 
-/// Chat-completions `reasoning_effort` spellings, weakest first.
-const CHAT_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// Resolve a portable effort to a `reasoning_effort` value the model lists in
-/// the models.dev catalogue, as OpenCode does for Go's OpenAI-compatible
-/// models. Levels differ per model (DeepSeek V4 Pro takes only `high`/`max`),
-/// so this picks the nearest listed level, preferring weaker on a miss, rather
-/// than sending a value the backend rejects. Models the catalogue lists no
-/// efforts for are refused, since guessing would also fail upstream.
-fn chat_reasoning_effort(
-    model: &str,
-    effort: ReasoningEffort,
-    listed: Option<&[String]>,
-) -> Result<&'static str, LlmError> {
-    let wanted = match effort {
-        ReasoningEffort::Minimal => 0,
-        ReasoningEffort::Low => 1,
-        ReasoningEffort::Medium => 2,
-        ReasoningEffort::High => 3,
-        ReasoningEffort::Maximum => 5,
-    };
-    let listed = listed.unwrap_or_default();
-    let available = |index: &usize| listed.iter().any(|value| value == CHAT_EFFORTS[*index]);
-    (0..=wanted)
-        .rev()
-        .find(available)
-        .or_else(|| (wanted + 1..CHAT_EFFORTS.len()).find(available))
-        .map(|index| CHAT_EFFORTS[index])
-        .ok_or_else(|| {
-            LlmError::Parse(format!(
-                "OpenCode Go model `{model}` lists no adjustable reasoning effort; use `auto` or `off`"
-            ))
-        })
+/// Effort levels a Go model offers, from its models.dev `effort` list, as
+/// OpenCode does: levels differ per model (DeepSeek V4 Pro takes only
+/// `high`/`max`), and Chat models take them as a top-level
+/// `reasoning_effort`. Messages models get no portable effort here, and an
+/// uncatalogued Chat model gets none rather than a guess the backend would
+/// reject; an uncatalogued Responses model passes every level through.
+fn efforts_for(dialect: Dialect, listed: Option<&[String]>) -> Option<Vec<ReasoningEffort>> {
+    match (dialect, listed) {
+        (Dialect::Messages, _) | (Dialect::Chat, None) => Some(Vec::new()),
+        (Dialect::Responses, None) => None,
+        (_, Some(listed)) => Some(ReasoningEffort::parse_levels(listed)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,28 +276,52 @@ mod tests {
     }
 
     #[test]
-    fn chat_effort_snaps_to_the_models_listed_levels() {
-        let levels = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-        let pro = levels(&["high", "max"]);
-        let flash = levels(&["low", "high", "max"]);
-        let resolve = |effort, listed: &[String]| {
-            chat_reasoning_effort("deepseek-v4-pro", effort, Some(listed)).unwrap()
-        };
-
-        assert_eq!(resolve(ReasoningEffort::Maximum, &pro), "max");
-        assert_eq!(resolve(ReasoningEffort::High, &pro), "high");
-        // Nothing at or below `low` is listed, so the weakest listed level.
-        assert_eq!(resolve(ReasoningEffort::Low, &pro), "high");
-        assert_eq!(resolve(ReasoningEffort::Medium, &flash), "low");
-        assert_eq!(resolve(ReasoningEffort::Minimal, &flash), "low");
-        // `xhigh`-only models still get their strongest level for maximum.
+    fn efforts_come_from_the_catalogue_per_dialect() {
+        use ReasoningEffort::*;
+        let listed = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            resolve(ReasoningEffort::Maximum, &levels(&["low", "xhigh"])),
-            "xhigh"
+            efforts_for(Dialect::Chat, Some(&listed(&["high", "max"]))),
+            Some(vec![High, Maximum])
         );
+        assert_eq!(
+            efforts_for(
+                Dialect::Responses,
+                Some(&listed(&["none", "low", "xhigh", "max"]))
+            ),
+            Some(vec![Low, ExtraHigh, Maximum])
+        );
+        assert_eq!(efforts_for(Dialect::Chat, Some(&[])), Some(vec![]));
+        assert_eq!(efforts_for(Dialect::Chat, None), Some(vec![]));
+        assert_eq!(efforts_for(Dialect::Responses, None), None);
+        assert_eq!(
+            efforts_for(Dialect::Messages, Some(&listed(&["low", "xhigh"]))),
+            Some(vec![])
+        );
+    }
 
-        assert!(chat_reasoning_effort("mimo", ReasoningEffort::High, Some(&[])).is_err());
-        assert!(chat_reasoning_effort("unknown", ReasoningEffort::High, None).is_err());
+    #[test]
+    fn fitted_deepseek_request_sends_its_own_level() {
+        let mut req = CompletionRequest {
+            model: "deepseek-v4-pro".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            reasoning: ReasoningPolicy::Effort(ReasoningEffort::Low),
+            session_id: None,
+            reasoning_summary: Default::default(),
+        };
+        let supported = [ReasoningEffort::High, ReasoningEffort::Maximum];
+        assert_eq!(
+            fit_reasoning(&req, Some(&supported)).reasoning,
+            ReasoningPolicy::Effort(ReasoningEffort::High)
+        );
+        req.reasoning = ReasoningPolicy::Effort(ReasoningEffort::Maximum);
+        assert!(matches!(
+            fit_reasoning(&req, Some(&supported)),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 
     #[test]

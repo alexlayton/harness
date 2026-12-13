@@ -1,9 +1,10 @@
 //! ChatGPT Codex subscription provider (SSE transport only).
 use crate::dialects::openai_codex_responses::OpenAiCodexResponsesClient;
 use crate::http::HttpClient;
+use crate::provider::fit_reasoning;
 use crate::{
-    CompletionRequest, EventStream, LlmError, ModelInfo, Provider, SubscriptionUsage,
-    SubscriptionUsageWindow,
+    CompletionRequest, EventStream, LlmError, ModelInfo, Provider, ReasoningEffort,
+    SubscriptionUsage, SubscriptionUsageWindow,
 };
 use auth::OpenAiCodexAuth;
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
@@ -128,6 +129,18 @@ impl OpenAiCodexProvider {
     }
 }
 
+/// Effort levels a Codex model offers: what models.dev lists, else the
+/// levels up to `xhigh` that every Codex model has accepted (newer models
+/// add `max`, which only the catalogue can confirm).
+fn codex_efforts(listed: Option<&[String]>) -> Vec<ReasoningEffort> {
+    let listed = ReasoningEffort::parse_levels(listed.unwrap_or_default());
+    if listed.is_empty() {
+        ReasoningEffort::ALL[..5].to_vec()
+    } else {
+        listed
+    }
+}
+
 #[async_trait::async_trait]
 impl Provider for OpenAiCodexProvider {
     fn name(&self) -> &'static str {
@@ -138,7 +151,14 @@ impl Provider for OpenAiCodexProvider {
     fn supports_images(&self, model: &str) -> bool {
         crate::catalog::model_accepts_images(crate::catalog::OPENAI_CODEX, model).unwrap_or(true)
     }
+    fn reasoning_efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        let listed = crate::catalog::remote_model(crate::catalog::OPENAI_CODEX, model)
+            .map(|remote| remote.efforts);
+        Some(codex_efforts(listed.as_deref()))
+    }
     async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
+        let request = fit_reasoning(request, self.reasoning_efforts(&request.model).as_deref());
+        let request = request.as_ref();
         if !CODEX_MODELS.iter().any(|model| model.id == request.model)
             && crate::catalog::remote_model(crate::catalog::OPENAI_CODEX, &request.model).is_none()
         {
@@ -323,6 +343,18 @@ fn redact(error: LlmError, secret: &str) -> LlmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_efforts_follow_the_catalogue_with_a_pre_max_fallback() {
+        use ReasoningEffort::*;
+        let listed = ["none", "low", "medium", "high", "xhigh", "max"].map(String::from);
+        assert_eq!(
+            codex_efforts(Some(&listed)),
+            [Low, Medium, High, ExtraHigh, Maximum]
+        );
+        // Uncatalogued models keep the historical ceiling: `max` fits to `xhigh`.
+        assert_eq!(codex_efforts(None), [Minimal, Low, Medium, High, ExtraHigh]);
+    }
 
     #[test]
     fn parses_codex_rate_limit_windows() {
