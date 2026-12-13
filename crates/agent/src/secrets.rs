@@ -596,6 +596,10 @@ impl Provider for MaskingProvider {
         self.inner.supports_images(model)
     }
 
+    fn reasoning_efforts(&self, model: &str) -> Option<Vec<llm::ReasoningEffort>> {
+        self.inner.reasoning_efforts(model)
+    }
+
     async fn subscription_usage(&self) -> Result<Option<SubscriptionUsage>, LlmError> {
         let usage = self
             .inner

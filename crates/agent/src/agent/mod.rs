@@ -562,6 +562,7 @@ impl Agent {
             self.publish_context_window();
         }
         send(&events, self.context_usage_event());
+        self.announce_reasoning_fit(&events);
         if self.prewalk.is_configured() {
             self.send_prewalk_state(PrewalkChange::Session, &events);
         }

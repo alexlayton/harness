@@ -103,6 +103,7 @@ pub fn into_ui_event(event: AgentEvent) -> tui::UiEvent {
             tui::UiEvent::ModelChanged { provider, model }
         }
         AgentEvent::ReasoningChanged { level } => tui::UiEvent::ReasoningChanged { level },
+        AgentEvent::ReasoningOptions { levels } => tui::UiEvent::ReasoningOptions { levels },
         AgentEvent::PrewalkChanged {
             armed,
             target,
@@ -581,6 +582,9 @@ mod tests {
                 id: 42,
                 error: Some("request timed out".into()),
             },
+            AgentEvent::ReasoningOptions {
+                levels: Some(vec!["high".into(), "max".into()]),
+            },
         ];
         let converted = events.into_iter().map(into_ui_event).collect::<Vec<_>>();
         assert!(matches!(converted[0], tui::UiEvent::TextDelta(_)));
@@ -647,6 +651,12 @@ mod tests {
             tui::UiEvent::BackgroundOperationFinished {
                 id: 42,
                 error: Some("request timed out".into())
+            }
+        );
+        assert_eq!(
+            converted[25],
+            tui::UiEvent::ReasoningOptions {
+                levels: Some(vec!["high".into(), "max".into()])
             }
         );
     }

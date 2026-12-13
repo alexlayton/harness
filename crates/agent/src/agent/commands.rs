@@ -446,6 +446,7 @@ impl Agent {
         }
         self.prewalk.forget_restore();
         self.set_reasoning_policy(reasoning);
+        self.announce_reasoning_fit(events);
         let notes = self.reload_external(&settings).await;
         let notice = settings.notice.into_iter().chain(notes).collect::<Vec<_>>();
         send(
@@ -645,6 +646,8 @@ impl Agent {
                     model,
                 },
             );
+            // Reload and prewalk announce once their reasoning is applied.
+            self.announce_reasoning_fit(events);
         }
         // A different model may have a different context window and stale
         // token counts; reset both so the next trigger re-baselines. Metadata
@@ -683,7 +686,36 @@ impl Agent {
                 return;
             }
         };
+        // An explicit choice is held to the active model's real levels: a
+        // silently snapped level would charge for effort nobody asked for.
+        // Inherited levels (model switches, config) are fitted instead.
+        if let llm::ReasoningPolicy::Effort(effort) = reasoning
+            && let Some(levels) = self.provider.reasoning_efforts(&self.model)
+            && !levels.contains(&effort)
+        {
+            send(
+                events,
+                AgentEvent::Error(unsupported_effort(&self.model, effort, &levels)),
+            );
+            return;
+        }
         self.apply_reasoning(reasoning, events);
+    }
+
+    /// Tell frontends which levels the active model offers and, when the
+    /// active policy is not one of them, which level requests now use.
+    /// Call once the model and reasoning for a change are both in place.
+    pub(crate) fn announce_reasoning_fit(&self, events: &mpsc::UnboundedSender<AgentEvent>) {
+        let levels = self.provider.reasoning_efforts(&self.model);
+        send(
+            events,
+            AgentEvent::ReasoningOptions {
+                levels: levels.as_ref().map(|levels| effort_names(levels)),
+            },
+        );
+        if let Some(notice) = fit_notice(&self.model, self.reasoning, levels.as_deref()) {
+            send(events, AgentEvent::Notice(notice));
+        }
     }
 
     /// Set and announce a user reasoning selection.
@@ -1013,9 +1045,157 @@ fn compact_boundary_control(
     }
 }
 
+/// Canonical names of effort levels, weakest first.
+fn effort_names(levels: &[llm::ReasoningEffort]) -> Vec<String> {
+    levels
+        .iter()
+        .map(|level| level.as_str().to_owned())
+        .collect()
+}
+
+/// Why `/reasoning <effort>` is refused for `model`, naming what it offers.
+fn unsupported_effort(
+    model: &str,
+    effort: llm::ReasoningEffort,
+    levels: &[llm::ReasoningEffort],
+) -> String {
+    if levels.is_empty() {
+        format!("{model} has no adjustable reasoning effort; use auto or off")
+    } else {
+        format!(
+            "{model} does not offer reasoning {effort}; choose {}, auto, or off",
+            effort_names(levels).join(", ")
+        )
+    }
+}
+
+/// Notice for an inherited policy that `model` does not offer, naming the
+/// level requests are fitted to. `None` when the policy is used as is.
+fn fit_notice(
+    model: &str,
+    reasoning: llm::ReasoningPolicy,
+    levels: Option<&[llm::ReasoningEffort]>,
+) -> Option<String> {
+    let fitted = reasoning.fit(levels);
+    if fitted == reasoning {
+        return None;
+    }
+    let levels = levels.unwrap_or_default();
+    Some(if levels.is_empty() {
+        format!("Reasoning {reasoning} → model default: {model} has no adjustable effort")
+    } else {
+        format!(
+            "Reasoning {reasoning} → {fitted}: {model} offers {}",
+            effort_names(levels).join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offers only `high` and `max`, like DeepSeek V4 Pro on OpenCode Go.
+    struct TwoLevels;
+
+    #[async_trait::async_trait]
+    impl llm::Provider for TwoLevels {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn reasoning_efforts(&self, _model: &str) -> Option<Vec<llm::ReasoningEffort>> {
+            Some(vec![
+                llm::ReasoningEffort::High,
+                llm::ReasoningEffort::Maximum,
+            ])
+        }
+
+        async fn stream(
+            &self,
+            _request: &llm::CompletionRequest,
+        ) -> Result<llm::EventStream, llm::LlmError> {
+            unreachable!("no turns run")
+        }
+
+        async fn list_models(&self) -> Result<Vec<llm::ModelInfo>, llm::LlmError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn explicit_reasoning_must_be_a_level_the_model_offers() {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let mut agent = Agent::new(
+            std::sync::Arc::new(TwoLevels),
+            tools::ToolRegistry::empty(),
+            "deepseek-v4-pro",
+            tokio_util::sync::CancellationToken::new(),
+        );
+        agent.handle_set_reasoning("low".into(), &events);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::Error(message)) if message.contains("choose high, max")
+        ));
+        assert_eq!(agent.reasoning, llm::ReasoningPolicy::Auto);
+
+        agent.handle_set_reasoning("maximum".into(), &events);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::ReasoningChanged { level }) if level == "max"
+        ));
+        // `auto` and `off` are always accepted.
+        agent.handle_set_reasoning("off".into(), &events);
+        assert_eq!(agent.reasoning, llm::ReasoningPolicy::Off);
+
+        // An inherited level is fitted and announced rather than refused.
+        agent.reasoning = llm::ReasoningPolicy::Effort(llm::ReasoningEffort::Low);
+        while rx.try_recv().is_ok() {}
+        agent.announce_reasoning_fit(&events);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::ReasoningOptions { levels: Some(levels) }) if levels == ["high", "max"]
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::Notice(notice)) if notice.starts_with("Reasoning low → high")
+        ));
+    }
+
+    #[test]
+    fn reasoning_messages_name_the_models_real_levels() {
+        use llm::ReasoningEffort::*;
+        use llm::ReasoningPolicy;
+        let pro = [High, Maximum];
+        assert_eq!(
+            unsupported_effort("deepseek-v4-pro", Low, &pro),
+            "deepseek-v4-pro does not offer reasoning low; choose high, max, auto, or off"
+        );
+        assert_eq!(
+            unsupported_effort("mimo", High, &[]),
+            "mimo has no adjustable reasoning effort; use auto or off"
+        );
+        assert_eq!(
+            fit_notice("deepseek-v4-pro", ReasoningPolicy::Effort(Low), Some(&pro)).as_deref(),
+            Some("Reasoning low → high: deepseek-v4-pro offers high, max")
+        );
+        assert_eq!(
+            fit_notice("mimo", ReasoningPolicy::Effort(High), Some(&[])).as_deref(),
+            Some("Reasoning high → model default: mimo has no adjustable effort")
+        );
+        assert_eq!(
+            fit_notice(
+                "deepseek-v4-pro",
+                ReasoningPolicy::Effort(Maximum),
+                Some(&pro)
+            ),
+            None
+        );
+        assert_eq!(
+            fit_notice("unknown", ReasoningPolicy::Effort(Low), None),
+            None
+        );
+    }
 
     /// A persistence failure must quarantine even when the user also
     /// interrupted; the old ordering returned `Continue` here.

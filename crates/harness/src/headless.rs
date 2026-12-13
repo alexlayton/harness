@@ -399,6 +399,7 @@ async fn drive_headless_events_core(
             | AgentEvent::SessionList { .. }
             | AgentEvent::ModelList { .. }
             | AgentEvent::ContextUsageUpdated { .. }
+            | AgentEvent::ReasoningOptions { .. }
             // `/skills` is a TUI command; headless stdout stays answer-only.
             | AgentEvent::SkillsLoaded { .. } => {}
         }
