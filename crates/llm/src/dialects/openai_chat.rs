@@ -18,6 +18,10 @@ pub enum ChatReasoningFormat {
     None,
     /// OpenRouter's unified `reasoning` object.
     OpenRouter,
+    /// Top-level `reasoning_effort` with an already-resolved wire value.
+    /// The provider picks the value (for example from the model's listed
+    /// levels), because Chat endpoints disagree on which levels exist.
+    ReasoningEffort(&'static str),
 }
 
 #[derive(Clone)]
@@ -121,6 +125,9 @@ pub fn build_request_body_with_reasoning(
                 );
             }
         }
+    }
+    if let ChatReasoningFormat::ReasoningEffort(effort) = reasoning_format {
+        body.insert("reasoning_effort".into(), Value::String(effort.into()));
     }
     body.insert("stream".into(), Value::Bool(true));
     body.insert("stream_options".into(), json!({ "include_usage": true }));
@@ -629,6 +636,21 @@ mod tests {
             session_id: None,
             reasoning_summary: Default::default(),
         }
+    }
+
+    #[test]
+    fn resolved_reasoning_effort_is_a_top_level_field() {
+        let body = build_request_body_with_reasoning(
+            &request(),
+            ChatReasoningFormat::ReasoningEffort("max"),
+        );
+        assert_eq!(body["reasoning_effort"], "max");
+        assert!(body.get("reasoning").is_none());
+        assert!(
+            build_request_body(&request())
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 
     #[test]
