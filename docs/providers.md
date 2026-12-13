@@ -147,11 +147,10 @@ even when another provider is active. For example:
 The catalog does not confirm account access or live model availability.
 
 Reasoning works differently by model. Models with adaptive thinking always
-think: `off` is rejected, and the other levels map to Claude's `low`,
-`medium`, and `high` effort. `maximum` uses `max` where the model supports
-it, and `high` otherwise. Other Claude models think only when you set an
-explicit level, which selects a thinking token budget. Thinking cannot be
-combined with a custom temperature.
+think: `off` is rejected, and the levels map to Claude's own efforts (`low`,
+`medium`, `high`, and `xhigh` or `max` where the model offers them). Other
+Claude models think only when you set an explicit level, which selects a
+thinking token budget. Thinking cannot be combined with a custom temperature.
 
 The older names `anthropic-subscription` and `claude-sub` remain valid aliases.
 Existing saved credentials still work; you do not need to log in again.
@@ -236,13 +235,37 @@ The interactive command supports inline suggestions and Tab completion:
 /reasoning high
 ```
 
-Supported values are `auto`, `off`, `minimal`, `low`, `medium`, `high`, and
-`maximum`. OpenAI Responses and Codex translate explicit levels directly;
-`maximum` uses their `xhigh` wire value. OpenRouter uses its unified reasoning
-extension. Generic Chat-compatible and Anthropic-compatible routes remain
-conservative when their endpoint does not advertise a portable effort control;
-models can still reason according to their own defaults. Explicit unsupported
-values may be rejected by the provider rather than silently downgraded.
+Supported values are `auto`, `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, and `max` (`maximum` is accepted as an alias for `max`). These are
+the levels providers themselves use, so a level is sent as the model's own
+value rather than approximated.
+
+Models offer different subsets. DeepSeek V4 Pro on OpenCode Go, for example,
+offers only `high` and `max`. Harness takes each model's levels from the
+[models.dev](https://models.dev) catalogue, and `/reasoning` suggests only
+`auto`, `off`, and the active model's levels:
+
+- Choosing a level the active model does not offer is an error that lists the
+  levels it does offer.
+- A level carried over from another model (after `/model`, a config reload, or
+  a prewalk handoff) is fitted to the nearest offered level, preferring a
+  weaker one, and a notice reports it, for example
+  `Reasoning low → high: deepseek-v4-pro offers high, max`. A model with no
+  adjustable effort uses its own default.
+
+Per provider:
+
+- **OpenCode Go** sends `reasoning_effort` to Chat Completions models and the
+  Responses `reasoning.effort` to Responses models, using the catalogue's
+  levels. Messages models (Qwen, MiniMax) use their defaults.
+- **OpenAI Codex** and **GitHub Copilot** Responses models use the catalogue's
+  levels; a model it does not list offers `minimal` through `xhigh`.
+- **OpenRouter** uses its unified `reasoning.effort`, which accepts `minimal`
+  through `xhigh` for every model.
+- **GitHub Copilot** Claude models use the account's thinking capabilities,
+  and its Chat Completions models use their defaults.
+- Generic OpenAI-compatible endpoints send no reasoning control, so models
+  reason according to their own defaults.
 
 ## Change the active model
 

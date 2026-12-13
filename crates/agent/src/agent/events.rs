@@ -110,6 +110,13 @@ pub enum AgentEvent {
     ReasoningChanged {
         level: String,
     },
+    /// Reasoning effort levels the active model offers, weakest first, so
+    /// frontends can offer exactly those (plus `auto` and `off`). `None`
+    /// means the provider cannot tell and every level is accepted. Sent at
+    /// startup and whenever the active model changes.
+    ReasoningOptions {
+        levels: Option<Vec<String>>,
+    },
     /// Prewalk arm state and target. `change` tells hosts which preference,
     /// if any, a command changed and may be persisted.
     PrewalkChanged {

@@ -325,9 +325,13 @@ mod tests {
         assert_eq!(auto["reasoning"]["effort"], "medium");
         assert_eq!(auto["include"][0], "reasoning.encrypted_content");
 
+        let extra = build_request_body(&request(ReasoningPolicy::Effort(
+            ReasoningEffort::ExtraHigh,
+        )));
+        assert_eq!(extra["reasoning"]["effort"], "xhigh");
         let maximum =
             build_request_body(&request(ReasoningPolicy::Effort(ReasoningEffort::Maximum)));
-        assert_eq!(maximum["reasoning"]["effort"], "xhigh");
+        assert_eq!(maximum["reasoning"]["effort"], "max");
     }
 
     #[test]

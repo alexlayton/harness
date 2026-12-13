@@ -78,17 +78,109 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
-/// Portable reasoning effort requested from a model.
+/// Portable reasoning effort requested from a model, weakest first.
 ///
-/// Providers translate these semantic levels to their own wire values. A
-/// provider may reject levels that the selected model does not support.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The ladder is the union of the levels providers actually expose
+/// (`minimal` through `max`), so for most models a portable level is the
+/// model's own level, not an approximation. Providers report which levels a
+/// model offers through [`crate::Provider::reasoning_efforts`] and fit other
+/// levels to the nearest one ([`ReasoningPolicy::fit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReasoningEffort {
     Minimal,
     Low,
     Medium,
     High,
+    /// Spelled `xhigh`, as OpenAI and Anthropic do.
+    ExtraHigh,
+    /// Spelled `max`; `maximum` is accepted as an alias.
     Maximum,
+}
+
+impl ReasoningEffort {
+    /// Every level, weakest first.
+    pub const ALL: [Self; 6] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::ExtraHigh,
+        Self::Maximum,
+    ];
+
+    /// Canonical spelling, which is also the common wire value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::ExtraHigh => "xhigh",
+            Self::Maximum => "max",
+        }
+    }
+
+    /// Parse a level as spelled by users or model catalogues. `none` and
+    /// unknown spellings are not effort levels and return `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::ExtraHigh),
+            "max" | "maximum" => Some(Self::Maximum),
+            _ => None,
+        }
+    }
+
+    /// The distinct effort levels in a catalogue list, weakest first.
+    /// Non-effort values such as `none` are dropped.
+    pub fn parse_levels<S: AsRef<str>>(values: &[S]) -> Vec<Self> {
+        let mut levels: Vec<Self> = values
+            .iter()
+            .filter_map(|value| Self::parse(value.as_ref()))
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        levels
+    }
+
+    /// Levels from a model's catalogue effort list, or `None` when the
+    /// catalogue has no effort metadata (no entry or an empty list) and the
+    /// caller should fall back to its own default. A list naming only
+    /// non-effort values such as `none` yields `Some(vec![])`: the model
+    /// explicitly offers no adjustable effort, which must not be mistaken
+    /// for missing data.
+    pub fn parse_listed<S: AsRef<str>>(listed: Option<&[S]>) -> Option<Vec<Self>> {
+        listed
+            .filter(|listed| !listed.is_empty())
+            .map(Self::parse_levels)
+    }
+
+    /// The supported level closest to `self`: itself when offered, else the
+    /// next weaker one (asking for less is the cheaper surprise), else the
+    /// weakest stronger one. `None` when `supported` is empty.
+    pub fn nearest(self, supported: &[Self]) -> Option<Self> {
+        supported
+            .iter()
+            .copied()
+            .filter(|level| *level <= self)
+            .max()
+            .or_else(|| {
+                supported
+                    .iter()
+                    .copied()
+                    .filter(|level| *level > self)
+                    .min()
+            })
+    }
+}
+
+impl fmt::Display for ReasoningEffort {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
 }
 
 /// How much reasoning summary text to request alongside reasoning. Summaries
@@ -187,11 +279,21 @@ impl ReasoningPolicy {
         match self {
             Self::Auto => "auto",
             Self::Off => "off",
-            Self::Effort(ReasoningEffort::Minimal) => "minimal",
-            Self::Effort(ReasoningEffort::Low) => "low",
-            Self::Effort(ReasoningEffort::Medium) => "medium",
-            Self::Effort(ReasoningEffort::High) => "high",
-            Self::Effort(ReasoningEffort::Maximum) => "maximum",
+            Self::Effort(effort) => effort.as_str(),
+        }
+    }
+
+    /// Fit this policy to the levels a model offers (see
+    /// [`crate::Provider::reasoning_efforts`]). `None` means unknown and
+    /// leaves the policy unchanged; an effort snaps to the nearest offered
+    /// level, and a model with no adjustable effort falls back to its own
+    /// default (`Auto`) rather than failing every request.
+    pub fn fit(self, supported: Option<&[ReasoningEffort]>) -> Self {
+        match (self, supported) {
+            (Self::Effort(effort), Some(supported)) => {
+                effort.nearest(supported).map_or(Self::Auto, Self::Effort)
+            }
+            _ => self,
         }
     }
 }
@@ -209,14 +311,11 @@ impl FromStr for ReasoningPolicy {
         match value.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "off" | "none" => Ok(Self::Off),
-            "minimal" => Ok(Self::Effort(ReasoningEffort::Minimal)),
-            "low" => Ok(Self::Effort(ReasoningEffort::Low)),
-            "medium" => Ok(Self::Effort(ReasoningEffort::Medium)),
-            "high" => Ok(Self::Effort(ReasoningEffort::High)),
-            "maximum" | "max" | "xhigh" => Ok(Self::Effort(ReasoningEffort::Maximum)),
-            _ => Err(format!(
-                "invalid reasoning effort `{value}` (expected auto, off, minimal, low, medium, high, or maximum)"
-            )),
+            other => ReasoningEffort::parse(other).map(Self::Effort).ok_or_else(|| {
+                format!(
+                    "invalid reasoning effort `{value}` (expected auto, off, minimal, low, medium, high, xhigh, or max)"
+                )
+            }),
         }
     }
 }
@@ -413,6 +512,69 @@ mod image_tests {
             ]
         );
         assert!(matches!(messages[0].content[0], Content::Image(_)));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+
+    #[test]
+    fn spellings_round_trip_and_keep_legacy_aliases() {
+        for effort in ReasoningEffort::ALL {
+            let policy = ReasoningPolicy::Effort(effort);
+            assert_eq!(policy.to_string().parse::<ReasoningPolicy>(), Ok(policy));
+        }
+        // `maximum` was the canonical spelling before `xhigh` existed, so
+        // saved configs and sessions keep parsing.
+        assert_eq!(
+            "maximum".parse::<ReasoningPolicy>(),
+            Ok(ReasoningPolicy::Effort(ReasoningEffort::Maximum))
+        );
+        assert_eq!(
+            "XHigh".parse::<ReasoningPolicy>(),
+            Ok(ReasoningPolicy::Effort(ReasoningEffort::ExtraHigh))
+        );
+        assert_eq!("none".parse::<ReasoningPolicy>(), Ok(ReasoningPolicy::Off));
+        assert!("extreme".parse::<ReasoningPolicy>().is_err());
+    }
+
+    #[test]
+    fn catalogue_levels_parse_sorted_without_none() {
+        assert_eq!(
+            ReasoningEffort::parse_levels(&["max", "none", "high", "max", "bogus"]),
+            [ReasoningEffort::High, ReasoningEffort::Maximum]
+        );
+    }
+
+    #[test]
+    fn explicit_no_effort_lists_are_not_missing_metadata() {
+        assert_eq!(ReasoningEffort::parse_listed::<&str>(None), None);
+        assert_eq!(ReasoningEffort::parse_listed::<&str>(Some(&[])), None);
+        assert_eq!(ReasoningEffort::parse_listed(Some(&["none"])), Some(vec![]));
+        assert_eq!(
+            ReasoningEffort::parse_listed(Some(&["none", "high"])),
+            Some(vec![ReasoningEffort::High])
+        );
+    }
+
+    #[test]
+    fn fit_snaps_weaker_first_and_drops_unsupported_effort() {
+        use ReasoningEffort::*;
+        let pro = [High, Maximum];
+        let fit =
+            |effort, levels: &[ReasoningEffort]| ReasoningPolicy::Effort(effort).fit(Some(levels));
+        assert_eq!(fit(Maximum, &pro), ReasoningPolicy::Effort(Maximum));
+        assert_eq!(fit(ExtraHigh, &pro), ReasoningPolicy::Effort(High));
+        // Nothing weaker is offered, so the weakest stronger level.
+        assert_eq!(fit(Low, &pro), ReasoningPolicy::Effort(High));
+        assert_eq!(fit(High, &[]), ReasoningPolicy::Auto);
+        // Unknown capabilities and non-effort policies pass through.
+        assert_eq!(
+            ReasoningPolicy::Effort(Minimal).fit(None),
+            ReasoningPolicy::Effort(Minimal)
+        );
+        assert_eq!(ReasoningPolicy::Off.fit(Some(&pro)), ReasoningPolicy::Off);
     }
 }
 

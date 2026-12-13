@@ -1,7 +1,10 @@
 use crate::retry::with_retry;
-use crate::{CompletionRequest, LlmError, ModelInfo, StreamEvent, SubscriptionUsage};
+use crate::{
+    CompletionRequest, LlmError, ModelInfo, ReasoningEffort, StreamEvent, SubscriptionUsage,
+};
 use futures_core::Stream;
 use futures_util::StreamExt;
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -18,6 +21,23 @@ pub type RetryCallback = Arc<dyn for<'a> Fn(u32, &'a LlmError) + Send + Sync>;
 pub(crate) fn redact_stream(stream: EventStream, secret: &str) -> EventStream {
     let secret = secret.to_owned();
     Box::pin(stream.map(move |item| item.map_err(|error| error.redacted(&secret))))
+}
+
+/// `req` with its reasoning fitted to the levels the model offers (see
+/// [`crate::ReasoningPolicy::fit`]). Borrowed when nothing changes, which is
+/// the common case, so the history is only cloned for a snapped level.
+pub(crate) fn fit_reasoning<'a>(
+    req: &'a CompletionRequest,
+    supported: Option<&[ReasoningEffort]>,
+) -> Cow<'a, CompletionRequest> {
+    let fitted = req.reasoning.fit(supported);
+    if fitted == req.reasoning {
+        Cow::Borrowed(req)
+    } else {
+        let mut owned = req.clone();
+        owned.reasoning = fitted;
+        Cow::Owned(owned)
+    }
 }
 
 #[async_trait::async_trait]
@@ -50,6 +70,15 @@ pub trait Provider: Send + Sync {
     /// would reject; providers with knowledge of their models override it.
     fn supports_images(&self, _model: &str) -> bool {
         false
+    }
+
+    /// Reasoning effort levels `model` offers, weakest first, so frontends
+    /// can show the model's real choices. `None` means unknown: every level
+    /// is offered and passed through. An empty list means the model has no
+    /// adjustable effort. Providers fit requests to this list, so an
+    /// inherited level the model lacks snaps to the nearest offered one.
+    fn reasoning_efforts(&self, _model: &str) -> Option<Vec<ReasoningEffort>> {
+        None
     }
 
     /// The provider this one decorates, when it is a pure wrapper (for

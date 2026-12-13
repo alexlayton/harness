@@ -161,7 +161,7 @@ pub(crate) fn serialize(req: &CompletionRequest) -> Result<Vec<u8>, LlmError> {
         }
     }
     body["metadata"] = json!({"user_id":format!("user_{:x}_account_{}_session_{}",Sha256::digest(uuid::Uuid::new_v4().as_bytes()),uuid::Uuid::new_v4(),uuid::Uuid::new_v4())});
-    let (adaptive, max_effort) = crate::providers::anthropic_subscription::model_traits(&req.model)
+    let (adaptive, _) = crate::providers::anthropic_subscription::model_traits(&req.model)
         .unwrap_or((false, false));
     let thinking = adaptive || matches!(req.reasoning, ReasoningPolicy::Effort(_));
     if adaptive && req.reasoning == ReasoningPolicy::Off {
@@ -177,10 +177,10 @@ pub(crate) fn serialize(req: &CompletionRequest) -> Result<Vec<u8>, LlmError> {
             ));
         }
         if adaptive {
-            let effort = match req.reasoning {
-                ReasoningPolicy::Effort(ReasoningEffort::Minimal | ReasoningEffort::Low) => "low",
-                ReasoningPolicy::Effort(ReasoningEffort::Medium) => "medium",
-                ReasoningPolicy::Effort(ReasoningEffort::Maximum) if max_effort => "max",
+            let efforts = crate::providers::anthropic_subscription::model_efforts(&req.model);
+            let effort = match req.reasoning.fit(efforts.as_deref()) {
+                ReasoningPolicy::Effort(ReasoningEffort::Minimal) => "low",
+                ReasoningPolicy::Effort(effort) => effort.as_str(),
                 _ => "high",
             };
             body["thinking"] = json!({"type":"adaptive","display":"summarized"});
@@ -193,6 +193,7 @@ pub(crate) fn serialize(req: &CompletionRequest) -> Result<Vec<u8>, LlmError> {
                 ReasoningPolicy::Effort(ReasoningEffort::Minimal) => 1024,
                 ReasoningPolicy::Effort(ReasoningEffort::Low) => 4096,
                 ReasoningPolicy::Effort(ReasoningEffort::Medium) => 10240,
+                ReasoningPolicy::Effort(ReasoningEffort::ExtraHigh) => 32768,
                 ReasoningPolicy::Effort(ReasoningEffort::Maximum) => 49152,
                 _ => 20480,
             };

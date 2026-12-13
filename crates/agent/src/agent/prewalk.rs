@@ -328,6 +328,7 @@ impl Agent {
                     reasoning: reasoning.map(|reasoning| reasoning.to_string()),
                 },
             );
+            self.announce_reasoning_fit(events);
         }
         RestoreOutcome::Ready
     }
@@ -413,6 +414,7 @@ impl Agent {
                 reasoning: reasoning.map(|reasoning| reasoning.to_string()),
             },
         );
+        self.announce_reasoning_fit(events);
         Ok(())
     }
 }

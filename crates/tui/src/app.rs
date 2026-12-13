@@ -314,6 +314,9 @@ pub struct CrossTerm {
     model: String,
     provider: String,
     reasoning: String,
+    /// Reasoning levels the active model offers, as last reported by the
+    /// agent; `None` until reported or when the provider cannot tell.
+    reasoning_levels: Option<Vec<String>>,
     /// Whether this conversation has a pending prewalk handoff.
     prewalk_armed: bool,
     /// Prewalk target as `[<provider>:]<model>`, once the agent reports one.
@@ -466,6 +469,7 @@ impl CrossTerm {
             model: model.to_owned(),
             provider: provider.to_owned(),
             reasoning: "auto".to_owned(),
+            reasoning_levels: None,
             prewalk_armed: false,
             prewalk_target: None,
             prewalk_reasoning: None,
@@ -1168,7 +1172,7 @@ impl CrossTerm {
         }
         if matches!(&command, ParsedCommand::SetPrewalkReasoning { level: None }) {
             self.add_notice(format!(
-                "usage: /prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|maximum] (current: {})",
+                "usage: /prewalk-reasoning [inherit|auto|off|minimal|low|medium|high|xhigh|max] (current: {})",
                 self.prewalk_reasoning.as_deref().unwrap_or(commands::PREWALK_INHERIT)
             ));
             return Ok(());
@@ -1187,7 +1191,8 @@ impl CrossTerm {
         }
         if matches!(&command, ParsedCommand::SetReasoning { level: None }) {
             self.add_notice(format!(
-                "usage: /reasoning [auto|off|minimal|low|medium|high|maximum] (current: {})",
+                "usage: /reasoning [{}] (current: {})",
+                commands::reasoning_choices(self.reasoning_levels.as_deref()).join("|"),
                 self.reasoning
             ));
             return Ok(());
@@ -1505,6 +1510,12 @@ impl CrossTerm {
             UiEvent::ReasoningChanged { level } => {
                 self.reasoning = level;
                 self.add_notice(format!("Reasoning effort: {}", self.reasoning));
+            }
+            UiEvent::ReasoningOptions { levels } => {
+                self.reasoning_levels = levels;
+                if commands::is_command_input(&self.input) {
+                    self.refresh_completion();
+                }
             }
             UiEvent::Reloaded {
                 provider,

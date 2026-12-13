@@ -1,5 +1,6 @@
 use crate::dialects::openai_chat::{ChatReasoningFormat, OpenAiChatClient};
-use crate::{CompletionRequest, EventStream, LlmError, ModelInfo, Provider};
+use crate::provider::fit_reasoning;
+use crate::{CompletionRequest, EventStream, LlmError, ModelInfo, Provider, ReasoningEffort};
 use reqwest::header::{HeaderMap, HeaderValue};
 
 pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -32,8 +33,15 @@ impl Provider for OpenRouterProvider {
         crate::catalog::model_accepts_images(crate::catalog::OPENROUTER, model).unwrap_or(false)
     }
 
+    /// OpenRouter normalizes `reasoning.effort` across upstream models and
+    /// documents `minimal` through `xhigh`, so every model offers those.
+    fn reasoning_efforts(&self, _model: &str) -> Option<Vec<ReasoningEffort>> {
+        Some(ReasoningEffort::ALL[..5].to_vec())
+    }
+
     async fn stream(&self, req: &CompletionRequest) -> Result<EventStream, LlmError> {
-        self.chat.stream(req).await
+        let req = fit_reasoning(req, self.reasoning_efforts(&req.model).as_deref());
+        self.chat.stream(&req).await
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {

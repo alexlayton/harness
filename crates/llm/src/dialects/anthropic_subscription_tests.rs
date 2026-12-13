@@ -60,6 +60,26 @@ fn latest_opus_models_use_adaptive_max_effort() {
 }
 
 #[test]
+fn adaptive_effort_fits_the_models_levels() {
+    // Sonnet 4.6 rejects `max`, so the strongest level it takes is sent.
+    let mut req = request();
+    req.model = "claude-sonnet-4-6".into();
+    req.reasoning = ReasoningPolicy::Effort(crate::ReasoningEffort::Maximum);
+    let body: Value = serde_json::from_slice(&serialize(&req).unwrap()).unwrap();
+    assert_eq!(body["output_config"]["effort"], "high");
+
+    use crate::ReasoningEffort::*;
+    use crate::providers::anthropic_subscription::adaptive_efforts;
+    assert_eq!(
+        adaptive_efforts(Some(vec![Low, Medium, High, ExtraHigh, Maximum]), false),
+        [Low, Medium, High, ExtraHigh]
+    );
+    assert_eq!(adaptive_efforts(None, true), [Low, Medium, High, Maximum]);
+    // An explicit no-effort list is not missing metadata.
+    assert_eq!(adaptive_efforts(Some(Vec::new()), true), []);
+}
+
+#[test]
 fn billing_matches_upstream_utf16_vectors() {
     // Generated with /root/code/pi-sub-anthropic/fingerprint.ts createClaudeBillingHeader.
     for (text, suffix) in [

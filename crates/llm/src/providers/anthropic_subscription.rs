@@ -1,7 +1,7 @@
 //! Unofficial Claude subscription provider, ported from pi-sub-anthropic/omp.
 //! MIT attribution: see THIRD_PARTY_NOTICES.md. Never falls back to API billing.
 use crate::dialects::anthropic_subscription::{self as wire, SubscriptionParser};
-use crate::{CompletionRequest, EventStream, LlmError, ModelInfo, Provider};
+use crate::{CompletionRequest, EventStream, LlmError, ModelInfo, Provider, ReasoningEffort};
 use auth::AnthropicSubscriptionAuth;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::sync::Arc;
@@ -74,6 +74,39 @@ pub(crate) fn model_traits(id: &str) -> Option<(bool, bool)> {
     let remote = crate::catalog::remote_model(crate::catalog::ANTHROPIC_SUBSCRIPTION, id)?;
     let adaptive = !remote.efforts.is_empty() && !remote.budget_tokens;
     Some((adaptive, remote.efforts.iter().any(|e| e == "max")))
+}
+
+/// Effort levels a subscription model offers. Budget-thinking models map
+/// every level to a token budget. Adaptive models offer the efforts the
+/// catalogue lists, else `low`/`medium`/`high` (plus `max` where the table
+/// allows it); the built-in table's verified `max_effort` wins over the
+/// catalogue, which lists `max` for some models that reject it.
+pub(crate) fn model_efforts(id: &str) -> Option<Vec<ReasoningEffort>> {
+    let (adaptive, max_effort) = model_traits(id)?;
+    if !adaptive {
+        return Some(ReasoningEffort::ALL.to_vec());
+    }
+    let listed = crate::catalog::remote_model(crate::catalog::ANTHROPIC_SUBSCRIPTION, id)
+        .and_then(|remote| ReasoningEffort::parse_listed(Some(&remote.efforts)));
+    Some(adaptive_efforts(listed, max_effort))
+}
+
+/// `listed` is `None` without catalogue effort metadata, which falls back to
+/// the built-in levels; an explicit empty list stays empty.
+pub(crate) fn adaptive_efforts(
+    listed: Option<Vec<ReasoningEffort>>,
+    max_effort: bool,
+) -> Vec<ReasoningEffort> {
+    let mut listed = listed.unwrap_or_else(|| {
+        vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Maximum,
+        ]
+    });
+    listed.retain(|effort| max_effort || *effort != ReasoningEffort::Maximum);
+    listed
 }
 
 /// Separate provider identity keeps existing Anthropic routes unchanged.
@@ -155,6 +188,10 @@ impl Provider for AnthropicSubscriptionProvider {
     }
     /// Claude models accept images; the catalogue can only say otherwise for
     /// a model it lists as text-only.
+    fn reasoning_efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        model_efforts(model)
+    }
+
     fn supports_images(&self, model: &str) -> bool {
         crate::catalog::model_accepts_images(crate::catalog::ANTHROPIC_SUBSCRIPTION, model)
             .unwrap_or(true)

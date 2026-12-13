@@ -576,9 +576,12 @@ mod tests {
         assert_eq!(auto["reasoning"]["summary"], "auto");
         assert!(auto["reasoning"].get("effort").is_none());
 
+        let extra = ReasoningPolicy::Effort(crate::ReasoningEffort::ExtraHigh);
+        let explicit = build_request_body(&request(extra), extra);
+        assert_eq!(explicit["reasoning"]["effort"], "xhigh");
         let maximum = ReasoningPolicy::Effort(crate::ReasoningEffort::Maximum);
         let explicit = build_request_body(&request(maximum), maximum);
-        assert_eq!(explicit["reasoning"]["effort"], "xhigh");
+        assert_eq!(explicit["reasoning"]["effort"], "max");
         assert_eq!(explicit["reasoning"]["summary"], "auto");
     }
 

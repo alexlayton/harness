@@ -221,6 +221,12 @@ pub enum UiEvent {
     ReasoningChanged {
         level: String,
     },
+    /// Reasoning levels the active model offers, weakest first; `None` when
+    /// the provider cannot tell. `/reasoning` completion offers only these
+    /// (plus `auto` and `off`).
+    ReasoningOptions {
+        levels: Option<Vec<String>>,
+    },
     /// A `/reload` finished. Unlike `ModelChanged`, one notice reports the
     /// active selections and any `notice` detail from the host.
     Reloaded {
