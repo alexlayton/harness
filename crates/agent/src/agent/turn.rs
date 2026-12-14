@@ -1,5 +1,6 @@
 use super::InputMessage;
 use super::persistence::usage_event;
+use super::prewalk::RestoreOutcome;
 use super::{
     Agent, AgentEvent, CompactionReason, MAX_TOOL_ROUNDS_PER_TURN, MAX_TURN_RECOVERIES,
     StreamRecovery, TurnError, send,
@@ -146,6 +147,25 @@ impl Agent {
         input: &mut mpsc::UnboundedReceiver<InputMessage>,
         cancel: &CancellationToken,
     ) -> Result<(), TurnError> {
+        // A new task starts its own prewalk cycle: return to the planning
+        // model and arm again before the first request, so the next task is
+        // planned on the strong model instead of staying on the previous
+        // target. Nothing is persisted yet, so stopping here is clean.
+        match self.restart_prewalk_for_next_task(events).await {
+            RestoreOutcome::Ready => {}
+            // The refusal is already reported, and dropping the message would
+            // lose the task: run it on the current model, still disarmed.
+            RestoreOutcome::Rejected => {}
+            RestoreOutcome::Stop(TurnControl::Shutdown) => return Err(TurnError::Shutdown),
+            // The switch was reported but its durability is uncertain.
+            RestoreOutcome::Stop(TurnControl::Quarantine) => {
+                return Err(TurnError::Persist(
+                    "prewalk restore could not be persisted".into(),
+                ));
+            }
+            // `RestoreOutcome::Stop` only carries the two stops above.
+            RestoreOutcome::Stop(TurnControl::Continue) => {}
+        }
         let user_text = self.secret_masker.mask_text(&user_text);
         // Detect images before anything is persisted so a rejected prompt
         // leaves the session untouched.

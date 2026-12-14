@@ -282,6 +282,37 @@ impl Agent {
         }
     }
 
+    /// Before each new task (a user or skill turn), start a fresh prewalk
+    /// cycle when the preference is enabled and an earlier task handed off:
+    /// return to the planning selection and arm again, so the next task is
+    /// planned on the strong model instead of staying on the target. A user
+    /// `/model` or `/reasoning` after the handoff clears the restore point,
+    /// so their choice wins. A rejected restore stays disarmed.
+    ///
+    /// The return only switches models: the handoff's ephemeral note stays in
+    /// history as context from the previous task, and the planning nudge for
+    /// the new task is then appended to the system prompt.
+    pub(crate) async fn restart_prewalk_for_next_task(
+        &mut self,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> RestoreOutcome {
+        if !self.prewalk.enabled
+            || self.prewalk.armed
+            || self.prewalk.target.is_none()
+            || self.prewalk.restore.is_none()
+        {
+            return RestoreOutcome::Ready;
+        }
+        match self.restore_prewalk_planning(events).await {
+            RestoreOutcome::Ready => {
+                self.prewalk.armed = true;
+                self.send_prewalk_state(PrewalkChange::Session, events);
+                RestoreOutcome::Ready
+            }
+            other => other,
+        }
+    }
+
     /// Return to the planning model and reasoning after a handoff, unless the
     /// user replaced them. Like the handoff, this is not a user selection, so
     /// it is announced as [`AgentEvent::PrewalkRestored`].
@@ -527,8 +558,8 @@ mod tests {
             .map(|(model, nudged, _)| (model.as_str(), *nudged))
             .collect::<Vec<_>>();
         // Other tools keep planning; the (failed) edit ends it; the later
-        // write does not trigger a second handoff. `/new` returns to the
-        // planning model and arms again.
+        // write does not trigger a second handoff. The next task returns to
+        // the planning model and arms again before its first request.
         assert_eq!(
             routing,
             [
@@ -680,6 +711,159 @@ mod tests {
                 images: Vec::new(),
             }
         }
+    }
+
+    /// Records the model, nudge presence, and reasoning of each request.
+    struct RoutingOnly {
+        calls: AtomicUsize,
+        scripts: Vec<Vec<StreamEvent>>,
+        seen: Mutex<Vec<(String, bool, ReasoningPolicy)>>,
+    }
+
+    #[async_trait]
+    impl Provider for RoutingOnly {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        async fn stream(&self, request: &CompletionRequest) -> Result<EventStream, LlmError> {
+            let index = self.calls.fetch_add(1, Ordering::SeqCst);
+            let nudged = request
+                .system
+                .as_deref()
+                .is_some_and(|system| system.contains(PLANNING_NUDGE));
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.model.clone(), nudged, request.reasoning));
+            let script = self.scripts.get(index).cloned().unwrap_or_default();
+            Ok(Box::pin(stream::iter(script.into_iter().map(Ok))))
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, LlmError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Run two ordinary tasks with prewalk enabled, optionally with one
+    /// command between them, and report the model, nudge presence, and
+    /// reasoning of every request.
+    async fn routing_for_two_tasks(
+        edit_script: Vec<StreamEvent>,
+        between: Option<InputMessage>,
+    ) -> Vec<(String, bool, ReasoningPolicy)> {
+        let done = StreamEvent::Done {
+            stop_reason: None,
+            usage: None,
+        };
+        let provider = Arc::new(RoutingOnly {
+            calls: AtomicUsize::new(0),
+            scripts: vec![
+                edit_script,
+                vec![StreamEvent::TextDelta("done".into()), done.clone()],
+                vec![StreamEvent::TextDelta("planned".into()), done],
+            ],
+            seen: Mutex::new(Vec::new()),
+        });
+        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        input_tx
+            .send(InputMessage::Message("change it".into()))
+            .unwrap();
+        if let Some(between) = between {
+            input_tx.send(between).unwrap();
+        }
+        input_tx
+            .send(InputMessage::Message("next task".into()))
+            .unwrap();
+        drop(input_tx);
+        Agent::new(
+            provider.clone(),
+            ToolRegistry::empty(),
+            "planner",
+            CancellationToken::new(),
+        )
+        .with_prewalk(PrewalkSettings {
+            enabled: true,
+            target: Some(PrewalkTarget {
+                provider: None,
+                model: "cheap".into(),
+            }),
+            armed: true,
+            reasoning: Some(ReasoningPolicy::Off),
+        })
+        .run(input_rx, event_tx)
+        .await;
+        let seen = provider.seen.lock().unwrap();
+        seen.clone()
+    }
+
+    #[tokio::test]
+    async fn the_next_task_is_planned_on_the_planning_model_again() {
+        let done = StreamEvent::Done {
+            stop_reason: None,
+            usage: None,
+        };
+        let routing = routing_for_two_tasks(vec![call("e", "edit"), done], None).await;
+        // Without a `/new`, the second task returns to the planning model and
+        // effort, and is armed again, before its first request. The planning
+        // selection is the agent's active model and reasoning; the target owns
+        // `prewalk.reasoning`.
+        assert_eq!(
+            routing,
+            [
+                ("planner".to_owned(), true, ReasoningPolicy::Auto),
+                ("cheap".to_owned(), false, ReasoningPolicy::Off),
+                ("planner".to_owned(), true, ReasoningPolicy::Auto),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_user_model_choice_after_the_handoff_wins() {
+        let done = StreamEvent::Done {
+            stop_reason: None,
+            usage: None,
+        };
+        // `/model` clears the restore point, so the next task stays where the
+        // user put it and is not armed.
+        let routing = routing_for_two_tasks(
+            vec![call("e", "edit"), done],
+            Some(InputMessage::SetModel {
+                provider: Some("mock".into()),
+                model: "chosen".into(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            routing
+                .iter()
+                .map(|(model, nudged, _)| (model.as_str(), *nudged))
+                .collect::<Vec<_>>(),
+            [("planner", true), ("cheap", false), ("chosen", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn prewalk_off_keeps_the_next_task_on_the_target() {
+        let done = StreamEvent::Done {
+            stop_reason: None,
+            usage: None,
+        };
+        // `/prewalk off` cancels the cycle, so the next task stays on the
+        // target model and is not nudged to plan.
+        let routing = routing_for_two_tasks(
+            vec![call("e", "edit"), done],
+            Some(InputMessage::SetPrewalk { enabled: false }),
+        )
+        .await;
+        assert_eq!(
+            routing
+                .iter()
+                .map(|(model, nudged, _)| (model.as_str(), *nudged))
+                .collect::<Vec<_>>(),
+            [("planner", true), ("cheap", false), ("cheap", false)]
+        );
     }
 
     #[tokio::test]
