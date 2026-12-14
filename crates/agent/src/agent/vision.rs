@@ -47,11 +47,15 @@ impl Agent {
         self
     }
 
-    /// Turn the images found in a prompt into message content, or explain
-    /// why the prompt cannot be sent. `Ok(None)` means the prompt was
-    /// rejected and the error has already been reported.
+    /// Turn the images found in a prompt into message content for `model`
+    /// on `reader` (the model that will receive the prompt, which can differ
+    /// from the active one when a prewalk cycle is about to restart), or
+    /// explain why the prompt cannot be sent. `Ok(None)` means the prompt
+    /// was rejected and the error has already been reported.
     pub(crate) async fn attach_prompt_images(
         &self,
+        reader: &Arc<dyn Provider>,
+        model: &str,
         prompt: &str,
         found: PromptImages,
         events: &mpsc::UnboundedSender<AgentEvent>,
@@ -63,16 +67,15 @@ impl Agent {
         if found.images.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        if self.provider.supports_images(&self.model) {
+        if reader.supports_images(model) {
             return Ok(Some(found.images.into_iter().map(Content::Image).collect()));
         }
         let Some(target) = self.vision.clone() else {
             send(
                 events,
                 AgentEvent::Error(format!(
-                    "`{}` cannot read images and no vision model is configured; \
-                     set [vision].model in config.toml or switch to an image-capable model",
-                    self.model
+                    "`{model}` cannot read images and no vision model is configured; \
+                     set [vision].model in config.toml or switch to an image-capable model"
                 )),
             );
             return Ok(None);

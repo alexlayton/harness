@@ -65,7 +65,10 @@ compaction.
 
 An armed prewalk (`crates/agent/src/agent/prewalk.rs`) can switch the active
 model once inside a turn, only after a persisted tool round that called `edit`
-or `write`, so a tool call and its result never span two models.
+or `write`, so a tool call and its result never span two models. While
+`[prewalk] enabled = true`, the next user or skill turn starts a new cycle:
+the agent returns to the planning model and effort, then arms again, so a
+later task is not planned on the previous target.
 
 Compaction can run before a request or after a context-overflow response. It
 appends a summary event and rebuilds provider history; it never rewrites old

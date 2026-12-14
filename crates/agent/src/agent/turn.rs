@@ -1,9 +1,11 @@
 use super::InputMessage;
 use super::persistence::usage_event;
+use super::prewalk::RestoreOutcome;
 use super::{
     Agent, AgentEvent, CompactionReason, MAX_TOOL_ROUNDS_PER_TURN, MAX_TURN_RECOVERIES,
     StreamRecovery, TurnError, send,
 };
+use crate::images::PromptImages;
 use crate::prompt::system_prompt_with_workspace_context;
 use futures_util::stream::StreamExt;
 use llm::{CompletionRequest, Content, LlmError, Message, RetryCallback, Role, StreamEvent};
@@ -147,23 +149,61 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<(), TurnError> {
         let user_text = self.secret_masker.mask_text(&user_text);
-        // Detect images before anything is persisted so a rejected prompt
-        // leaves the session untouched.
-        let image_content = {
+        // A new task starts its own prewalk cycle on the planning model, so
+        // its images are validated against that model, before anything is
+        // persisted: a rejected prompt leaves the session untouched, with no
+        // restore `ModelChange` appended.
+        let planning = self.next_task_planning_model();
+        let found = {
             let (text, root) = (user_text.clone(), self.tools.workspace_root().to_path_buf());
-            let found = tokio::task::spawn_blocking(move || {
-                crate::images::extract_prompt_images(&text, &root)
-            })
-            .await
-            .unwrap_or_default();
-            match self
-                .attach_prompt_images(&user_text, found, events, cancel)
-                .await?
-            {
-                Some(content) => content,
-                None => return Ok(()),
-            }
+            tokio::task::spawn_blocking(move || crate::images::extract_prompt_images(&text, &root))
+                .await
+                .unwrap_or_default()
         };
+        // Kept only when the restore may fall back to the active model.
+        let retry = (planning.is_some() && !found.images.is_empty()).then(|| PromptImages {
+            warnings: Vec::new(),
+            ..found.clone()
+        });
+        let (reader, model) =
+            planning.unwrap_or_else(|| (self.provider.clone(), self.model.clone()));
+        let Some(mut image_content) = self
+            .attach_prompt_images(&reader, &model, &user_text, found, events, cancel)
+            .await?
+        else {
+            return Ok(());
+        };
+        // Return to the planning model and arm again before the first
+        // request, so the next task is planned on the strong model instead of
+        // staying on the previous target.
+        match self.restart_prewalk_for_next_task(events).await {
+            RestoreOutcome::Ready => {}
+            // The refusal is already reported, and dropping the message would
+            // lose the task: run it on the current model, still disarmed. Its
+            // images were prepared for the planning model, so prepare them
+            // again for the model that will actually read them.
+            RestoreOutcome::Rejected => {
+                if let Some(found) = retry {
+                    let (reader, model) = (self.provider.clone(), self.model.clone());
+                    let Some(content) = self
+                        .attach_prompt_images(&reader, &model, &user_text, found, events, cancel)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    image_content = content;
+                }
+            }
+            RestoreOutcome::Stop(TurnControl::Shutdown) => return Err(TurnError::Shutdown),
+            // The switch was reported but its durability is uncertain.
+            RestoreOutcome::Stop(TurnControl::Quarantine) => {
+                return Err(TurnError::Persist(
+                    "prewalk restore could not be persisted".into(),
+                ));
+            }
+            // `RestoreOutcome::Stop` only carries the two stops above.
+            RestoreOutcome::Stop(TurnControl::Continue) => {}
+        }
         // Pre-turn auto-compaction trigger: run *before* the request is built
         // (never mid-stream), so provider-history validity is trivial. Exact
         // context from the last request when available, plus the new message

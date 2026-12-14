@@ -417,17 +417,19 @@ model still applies a different reasoning effort.
 
 The preference arms each new conversation, not resumed sessions. The handoff
 records a normal session model change, but it does not replace the saved
-`/model` or `/reasoning` choice. While prewalk is enabled, `/new` after a
-handoff returns to the planning model and reasoning effort and arms again.
-`/prewalk on` after a handoff does the same in the current conversation. Both
-skip the return when you used `/model` or `/reasoning` after the handoff, and
-the return does not change the saved choice either. Subagents started after
-the handoff use the target model.
+`/model` or `/reasoning` choice. One task is one cycle: after a handoff, your
+next prompt returns to the planning model and reasoning effort and arms the
+handoff again before it is sent, so a follow-up task is not planned on the
+target. `/new` and `/prewalk on` do the same immediately in the current
+conversation. All of them skip the return when you used `/model` or
+`/reasoning` after the handoff (your choice wins), and the return does not
+change the saved choice either. Subagents started after the handoff use the
+target model.
 
 | Command | Effect |
 |---|---|
 | `/prewalk` | Show the current state and target. |
-| `/prewalk on` | Arm the handoff for this conversation and save `enabled = true`. After a handoff, first return to the planning model. Saves the target only when none is saved. |
+| `/prewalk on` | Arm the handoff for this conversation and save `enabled = true`. After a handoff, first return to the planning model. A new task does the same on its own while `enabled = true`. Saves the target only when none is saved. |
 | `/prewalk off` | Cancel a pending handoff and save `enabled = false`. It does not switch back after a handoff. |
 | `/prewalk-model [<provider>:]<model>` | Set and save the target, with the same completion as `/model`. A pending handoff uses the new target. |
 | `/prewalk-reasoning [inherit\|<level>]` | Set and save the target reasoning effort. `inherit` removes it, so the handoff keeps the active effort. |
