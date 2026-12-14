@@ -15,7 +15,7 @@ const MAX_IMAGES: usize = 8;
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
 /// Images found in a prompt, plus problems worth surfacing to the user.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptImages {
     /// Attachments in prompt order, de-duplicated by path.
     pub images: Vec<ImageData>,
