@@ -94,6 +94,9 @@ pub(crate) struct PrewalkState {
     /// Planning selection restored by `/new` after a handoff, until the user
     /// selects another model or reasoning policy explicitly.
     restore: Option<PrewalkRestore>,
+    /// Whether history may still hold the in-memory handoff note, so the
+    /// per-task cleanup scans history only after a handoff.
+    handoff_note: bool,
 }
 
 impl PrewalkState {
@@ -105,6 +108,7 @@ impl PrewalkState {
             armed,
             reasoning: settings.reasoning,
             restore: None,
+            handoff_note: false,
         }
     }
 
@@ -290,14 +294,16 @@ impl Agent {
     /// `/model` or `/reasoning` after the handoff clears the restore point,
     /// so their choice wins. A rejected restore stays disarmed.
     ///
-    /// The previous task's handoff note is dropped from history either way:
-    /// it tells the model to follow the old plan, which would steer the new
-    /// task back toward the previous one.
+    /// The previous task's handoff note is dropped from history on every new
+    /// task, cycle or not (prewalk off, or a `/model` that replaced the
+    /// restore point): it tells the model to follow the old plan, which would
+    /// steer the new task back toward the previous one.
     pub(crate) async fn restart_prewalk_for_next_task(
         &mut self,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> RestoreOutcome {
         if !self.starts_new_prewalk_cycle() {
+            self.drop_handoff_note();
             return RestoreOutcome::Ready;
         }
         match self.restore_prewalk_planning(events).await {
@@ -346,6 +352,9 @@ impl Agent {
     /// removed too; the note is never persisted, so this rewrites nothing
     /// durable.
     fn drop_handoff_note(&mut self) {
+        if !std::mem::take(&mut self.prewalk.handoff_note) {
+            return;
+        }
         self.ephemeral_notes.retain(|note| note != HANDOFF_NOTE);
         self.history.retain_mut(|message| {
             if message.role != Role::User {
@@ -486,6 +495,7 @@ impl Agent {
         }
         self.prewalk.restore = Some(restore);
         self.push_ephemeral_note(HANDOFF_NOTE.into());
+        self.prewalk.handoff_note = true;
         send(
             events,
             AgentEvent::PrewalkHandoff {
@@ -997,6 +1007,7 @@ mod tests {
     /// and event.
     async fn handoff_then(
         seeing: &'static str,
+        between: Option<InputMessage>,
         next: String,
     ) -> (Vec<(String, Vec<llm::Message>)>, Vec<AgentEvent>) {
         let done = StreamEvent::Done {
@@ -1018,6 +1029,9 @@ mod tests {
         input_tx
             .send(InputMessage::Message("change it".into()))
             .unwrap();
+        if let Some(between) = between {
+            input_tx.send(between).unwrap();
+        }
         input_tx.send(InputMessage::Message(next)).unwrap();
         drop(input_tx);
         Agent::new(
@@ -1056,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_task_does_not_inherit_the_previous_handoff_note() {
-        let (seen, _) = handoff_then("none", "next task".into()).await;
+        let (seen, _) = handoff_then("none", None, "next task".into()).await;
         assert_eq!(seen.len(), 3);
         assert!(has_handoff_note(&seen[1].1), "the target gets the note");
         assert_eq!(seen[2].0, "planner");
@@ -1064,6 +1078,20 @@ mod tests {
             !has_handoff_note(&seen[2].1),
             "the new planning cycle must not be told to follow the old plan"
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_model_choice_also_drops_the_previous_handoff_note() {
+        // `/model` replaces the restore point, so no new cycle starts, but the
+        // next task is still independent of the old plan.
+        let between = InputMessage::SetModel {
+            provider: Some("mock".into()),
+            model: "chosen".into(),
+        };
+        let (seen, _) = handoff_then("none", Some(between), "next task".into()).await;
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].0, "chosen");
+        assert!(!has_handoff_note(&seen[2].1));
     }
 
     #[tokio::test]
@@ -1078,7 +1106,8 @@ mod tests {
         // The target reads images, the planning model does not, and there is
         // no vision model: the prompt is rejected against the planning model
         // without switching back to it.
-        let (seen, events) = handoff_then("cheap", format!("what is {}", path.display())).await;
+        let (seen, events) =
+            handoff_then("cheap", None, format!("what is {}", path.display())).await;
         assert_eq!(seen.len(), 2, "the rejected prompt is never sent");
         assert!(events.iter().any(|event| matches!(
             event,
