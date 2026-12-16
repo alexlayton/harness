@@ -4,6 +4,7 @@ use llm::{Message, Provider};
 use session::{Session, SessionStore, snapshot_entries};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tools::ToolRegistry;
@@ -12,8 +13,6 @@ use tools::ToolRegistry;
 use llm::{CompletionRequest, Content, Role, StreamEvent, ToolCall};
 #[cfg(test)]
 use session::{SessionCreateOptions, SessionEvent, StoredMessage};
-#[cfg(test)]
-use std::time::Instant;
 #[cfg(test)]
 use tools::{Concurrency, ToolOutput};
 
@@ -114,6 +113,9 @@ pub struct Agent {
     mcp: McpSlot,
     /// The MCP server configuration `mcp` was connected with.
     mcp_configs: Vec<mcp::McpServerConfig>,
+    /// Earliest time a failed automatic MCP reconnect may be retried, so a
+    /// dead server cannot stall every model request in a turn loop.
+    mcp_reconnect_after: Option<Instant>,
     /// Input messages received while a turn is running.  They are drained by
     /// `run` before the next turn starts.
     input: TurnInput,
@@ -286,6 +288,7 @@ impl Agent {
             reloader: None,
             mcp: McpSlot::default(),
             mcp_configs: Vec::new(),
+            mcp_reconnect_after: None,
             input: TurnInput::default(),
             ephemeral_notes: Vec::new(),
             last_context_tokens: None,
@@ -1435,6 +1438,9 @@ while IFS= read -r line; do
             printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fx","version":"1"}}}\n' "$id" ;;
         *'"method":"tools/list"'*)
             printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s","inputSchema":{"type":"object"}}]}}\n' "$id" "$TOOL" ;;
+        *'"method":"tools/call"'*)
+            # Simulates a server that crashes mid-session.
+            exit 1 ;;
     esac
 done
 "#;
@@ -1503,6 +1509,111 @@ done
         agent.reload_mcp(&[], None, &mut notes).await.unwrap();
         assert!(!has(&agent, "tool_b"));
         assert!(agent.mcp.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_reconnects_a_server_whose_transport_died_without_config_changes() {
+        let mut agent = Agent::new(
+            Arc::new(MockProvider {
+                calls: AtomicUsize::new(0),
+                scripts: vec![],
+                error_kind: MockErrorKind::Stream,
+            }),
+            ToolRegistry::empty(),
+            "demo",
+            CancellationToken::new(),
+        );
+        let config = vec![fixture_server("alpha", "tool_a")];
+        let mut notes = Vec::new();
+        agent.reload_mcp(&config, None, &mut notes).await.unwrap();
+        let tool = mcp::normalized_tool_name("alpha", "tool_a");
+        // The fixture exits on tools/call, killing the transport.
+        let output = agent
+            .tools
+            .execute(&tool, serde_json::json!({}), CancellationToken::new())
+            .await;
+        assert!(output.is_error);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agent.unhealthy_mcp_servers(false).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server never observed as failed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // `/reload` re-resolves the same config; it must still reconnect.
+        notes.clear();
+        agent.reload_mcp(&config, None, &mut notes).await.unwrap();
+        assert!(agent.unhealthy_mcp_servers(true).is_empty(), "{notes:?}");
+        assert!(
+            agent.tools.definitions().iter().any(|d| d.name == tool),
+            "reconnected server's tool must be registered"
+        );
+        // The live replacement answers tools/call (again by dying, a
+        // different error than "unavailable").
+        let output = agent
+            .tools
+            .execute(&tool, serde_json::json!({}), CancellationToken::new())
+            .await;
+        assert!(
+            !output.content.contains("is unavailable"),
+            "{}",
+            output.content
+        );
+    }
+
+    #[tokio::test]
+    async fn dead_server_is_reconnected_before_a_request_and_the_model_is_told() {
+        let mut agent = Agent::new(
+            Arc::new(MockProvider {
+                calls: AtomicUsize::new(0),
+                scripts: vec![],
+                error_kind: MockErrorKind::Stream,
+            }),
+            ToolRegistry::empty(),
+            "demo",
+            CancellationToken::new(),
+        );
+        let config = vec![fixture_server("alpha", "tool_a")];
+        let mut notes = Vec::new();
+        agent.reload_mcp(&config, None, &mut notes).await.unwrap();
+        let tool = mcp::normalized_tool_name("alpha", "tool_a");
+        let _ = agent
+            .tools
+            .execute(&tool, serde_json::json!({}), CancellationToken::new())
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agent.unhealthy_mcp_servers(false).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "server never observed as failed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        agent
+            .reconnect_dead_mcp(&tx, &CancellationToken::new())
+            .await;
+        assert!(agent.unhealthy_mcp_servers(false).is_empty());
+        assert!(
+            matches!(rx.try_recv(), Ok(AgentEvent::Notice(message)) if message.contains("reconnected")),
+            "a reconnect notice should be emitted"
+        );
+        assert!(
+            agent
+                .ephemeral_notes
+                .iter()
+                .any(|note| note.contains("reconnected")),
+            "the model should be told the tools work again"
+        );
+
+        // Nothing dead now: a second call does nothing.
+        agent
+            .reconnect_dead_mcp(&tx, &CancellationToken::new())
+            .await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

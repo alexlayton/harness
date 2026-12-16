@@ -364,7 +364,8 @@ impl McpTool {
         match self.health.status() {
             crate::ServerStatus::Ready => None,
             crate::ServerStatus::Failed => Some(format!(
-                "MCP server `{}` is unavailable: its connection closed or crashed",
+                "MCP server `{}` is unavailable: its connection closed or crashed; \
+                 Harness retries it before the next model request and on /reload",
                 self.server
             )),
             crate::ServerStatus::Closed => {
