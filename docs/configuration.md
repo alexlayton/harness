@@ -106,7 +106,8 @@ running agent, so you can add or change an MCP server without restarting:
   unchanged, servers whose connection dropped mid-session, optional servers that
   failed to start, and servers that announced a changed tool list are
   reconnected on their own, so a dead server does not stay unusable until
-  harness restarts;
+  harness restarts. `/reload` also retries servers that automatic reconnect
+  gave up on, and resets their retry budget;
 - codemode on/off and its tool selection, skills, and `AGENTS.md` context.
 
 It then reprints the header and a notice such as
@@ -720,8 +721,10 @@ and apply config or server tool-list changes without restarting. A server
 whose connection drops mid-session (a crash, or an HTTP session the remote end
 closed) is also reconnected automatically before the next model request. A
 failed attempt is retried after a 15-second backoff measured from the end of
-that attempt, the user and the model are told when it recovers, and calls made
-while it is down fail fast with an `unavailable` error.
+that attempt, for at most three attempts; after that the server is left down
+and `/reload` retries it manually. The user and the model are told when a
+server recovers, and calls made while it is down fail fast with an
+`unavailable` error.
 Calls are serialized as exclusive operations and run without
 a confirmation step. Subagents do not receive MCP tools.
 

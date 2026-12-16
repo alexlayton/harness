@@ -13,6 +13,12 @@ use tokio_util::sync::CancellationToken;
 /// than on every model request.
 const MCP_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
 
+/// Automatic reconnect attempts per server before Harness gives up and leaves
+/// the next attempt to `/reload`. A server that stays down (editor closed, host
+/// unreachable) must not spawn a process or block a request every 15 seconds
+/// for the rest of the session.
+pub(super) const MAX_AUTOMATIC_MCP_RECONNECTS: u32 = 3;
+
 /// What one reconnect attempt changed.
 struct Reconnect {
     /// Names that connected again and are now registered.
@@ -90,6 +96,11 @@ impl Agent {
             let unhealthy = self.unhealthy_mcp_servers(true);
             let mut error = None;
             if !unhealthy.is_empty() {
+                // An explicit `/reload` gives every retried server a fresh
+                // budget of automatic attempts, even if this attempt fails.
+                for name in &unhealthy {
+                    self.mcp_reconnect_attempts.remove(name);
+                }
                 match self.reconnect_mcp_servers(&unhealthy).await {
                     Ok(reconnect) => {
                         self.mcp_reconnect_after = None;
@@ -148,6 +159,7 @@ impl Agent {
         }
         let before = std::mem::replace(&mut self.mcp_configs, servers.to_vec());
         self.mcp_reconnect_after = None;
+        self.mcp_reconnect_attempts.clear();
         notes.insert(
             0,
             mcp_summary(&before, servers, &|text| self.secret_masker.mask_text(text)),
@@ -341,15 +353,21 @@ impl Agent {
     /// Reconnect MCP servers whose transport died during the session before
     /// the next model request, so the model does not keep hitting permanent
     /// "unavailable" errors. Optional servers that failed at startup are not
-    /// retried here, only on `/reload`. Failed attempts are spaced by
-    /// [`MCP_RECONNECT_BACKOFF`] measured from the end of the attempt, and the
-    /// whole reconnect is cancelled with the turn.
+    /// retried here, only on `/reload`. Each server gets
+    /// [`MAX_AUTOMATIC_MCP_RECONNECTS`] attempts, spaced by
+    /// [`MCP_RECONNECT_BACKOFF`] measured from the end of the previous attempt
+    /// and cancelled with the turn. Once the budget is spent the server is
+    /// left alone until `/reload` (or a config change) resets it.
     pub(crate) async fn reconnect_dead_mcp(
         &mut self,
         events: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) {
-        let unhealthy = self.unhealthy_mcp_servers(false);
+        let unhealthy: Vec<String> = self
+            .unhealthy_mcp_servers(false)
+            .into_iter()
+            .filter(|name| self.attempts_for(name) < MAX_AUTOMATIC_MCP_RECONNECTS)
+            .collect();
         if unhealthy.is_empty() {
             return;
         }
@@ -363,12 +381,11 @@ impl Agent {
             _ = cancel.cancelled() => return,
             result = self.reconnect_mcp_servers(&unhealthy) => result,
         };
-        match result {
+        let still_down: Vec<mcp::McpServerFailure> = match result {
             Ok(reconnect) => {
-                // If any retried server is still down, wait out the backoff
-                // before trying again; otherwise the next drop starts fresh.
-                self.mcp_reconnect_after = (!reconnect.still_down.is_empty())
-                    .then(|| Instant::now() + MCP_RECONNECT_BACKOFF);
+                for name in &reconnect.recovered {
+                    self.mcp_reconnect_attempts.remove(name);
+                }
                 if !reconnect.recovered.is_empty() {
                     let names = reconnect.recovered.join("`, `");
                     send(
@@ -381,31 +398,63 @@ impl Agent {
                         "MCP server(s) `{names}` dropped and were reconnected; their tools work again."
                     ));
                 }
-                // Notify only when the set of failures or their messages
-                // changed; a server that stays down across backoff windows
-                // must not repeat the same notice every attempt.
-                for failure in &reconnect.still_down {
-                    if !self.mcp_failure_notices.contains(failure) {
-                        send(
-                            events,
-                            AgentEvent::Notice(format!(
-                                "MCP server `{}` is still unavailable: {}",
-                                failure.name,
-                                self.secret_masker.mask_text(&failure.message)
-                            )),
-                        );
-                    }
-                }
-                self.mcp_failure_notices = reconnect.still_down.clone();
+                reconnect.still_down
             }
             Err(error) => {
-                self.mcp_reconnect_after = Some(Instant::now() + MCP_RECONNECT_BACKOFF);
                 send(
                     events,
                     AgentEvent::Notice(self.secret_masker.mask_text(&error)),
                 );
+                // Every retried server failed to connect; record the attempt
+                // against each so the budget still runs out.
+                unhealthy
+                    .iter()
+                    .map(|name| mcp::McpServerFailure {
+                        name: name.clone(),
+                        message: error.clone(),
+                    })
+                    .collect()
+            }
+        };
+        let mut backoff = false;
+        for failure in &still_down {
+            let attempts = self
+                .mcp_reconnect_attempts
+                .entry(failure.name.clone())
+                .or_insert(0);
+            *attempts = attempts.saturating_add(1);
+            if *attempts >= MAX_AUTOMATIC_MCP_RECONNECTS {
+                send(
+                    events,
+                    AgentEvent::Notice(format!(
+                        "MCP server `{}` is still unavailable after {MAX_AUTOMATIC_MCP_RECONNECTS} \
+                         automatic reconnects; run /reload to retry",
+                        failure.name
+                    )),
+                );
+            } else {
+                backoff = true;
+                // Notify only when the set of failures or their messages
+                // changed; a server that stays down across backoff windows
+                // must not repeat the same notice every attempt.
+                if !self.mcp_failure_notices.contains(failure) {
+                    send(
+                        events,
+                        AgentEvent::Notice(format!(
+                            "MCP server `{}` is still unavailable: {}",
+                            failure.name,
+                            self.secret_masker.mask_text(&failure.message)
+                        )),
+                    );
+                }
             }
         }
+        self.mcp_failure_notices = still_down;
+        self.mcp_reconnect_after = backoff.then(|| Instant::now() + MCP_RECONNECT_BACKOFF);
+    }
+
+    fn attempts_for(&self, name: &str) -> u32 {
+        self.mcp_reconnect_attempts.get(name).copied().unwrap_or(0)
     }
 }
 

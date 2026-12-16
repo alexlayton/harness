@@ -309,8 +309,10 @@ startup failure, or an announced tool-list change), splicing the replacements
 into the running runtime and keeping healthy servers and their state. Each
 retried server is connected independently so a required one that is still down
 cannot discard the others' replacements. Between model requests the agent also
-reconnects dead servers, with failed attempts backed off 15s from the end of
-attempt, cancelling with the turn. Only `rtk` still needs a restart, and
+reconnects dead servers, backing failed attempts off 15s from the end of the
+attempt and giving up after three failed attempts per server, with turn
+cancellation; `/reload` retries manually and resets the budget. Only `rtk`
+still needs a restart, and
 subagents keep their startup skills and context. OAuth credentials are stored separately in
 `auth.json`; API keys remain environment variables. Session roots can be
 changed with `HARNESS_SESSION_DIR` or `HARNESS_STATE_DIR`. `HARNESS_LOG` enables
