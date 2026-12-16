@@ -70,9 +70,9 @@ or `write`, so a tool call and its result never span two models. While
 the agent returns to the planning model and effort, then arms again, so a
 later task is not planned on the previous target.
 
-Compaction can run before a request or after a context-overflow response. It
-appends a summary event and rebuilds provider history; it never rewrites old
-session events.
+Compaction runs on `/compact`, before a request when opt-in `[compaction] auto`
+is set, or after a context-overflow response. It appends a summary event and
+rebuilds provider history; it never rewrites old session events.
 
 ## Frontends
 

@@ -494,13 +494,15 @@ accept.
 
 ## Compaction
 
-Harness automatically summarizes older context when token pressure reaches a
+Harness can summarize older context to free room in the model's context window.
+Automatic compaction is off by default: run `/compact` when you want a summary,
+or set `auto = true` to summarize before a turn once token pressure reaches the
 configured threshold. All fields are optional. Missing fields use the defaults
 shown here:
 
 ```toml
 [compaction]
-auto = true
+auto = false
 threshold = 0.80
 reserve_tokens = 16384
 keep_recent_turns = 10
@@ -510,8 +512,9 @@ max_summary_bytes = 12288
 context_window = 0
 ```
 
-- `auto`: Enable automatic compaction. Set it to `false` to use only
-  `/compact`.
+- `auto`: Enable automatic compaction before a turn. Off by default. Either
+  way, if the provider rejects a request as too long, Harness compacts and
+  retries it.
 - `threshold`: Trigger fraction of the context window.
 - `reserve_tokens`: Keep this amount available for the next model response.
 - `keep_recent_turns`: Keep this many recent turns verbatim.

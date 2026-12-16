@@ -37,7 +37,7 @@ pub struct RunOptions {
     pub prewalk_reasoning_effort: Option<ReasoningPolicy>,
     /// Workspace directory; defaults to the caller's current directory.
     pub workspace: Option<PathBuf>,
-    /// Disable durable session creation and automatic session compaction.
+    /// Disable durable session creation and compaction (automatic or manual).
     pub no_session: bool,
     /// Resume a session by ID, unique prefix, `latest`, or path.
     pub resume: Option<String>,
