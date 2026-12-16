@@ -337,12 +337,20 @@ pub struct TuiConfig {
     pub minimal: bool,
 }
 
-/// Explicit environment variables whose values are masked from model and
-/// durable conversation content.
+/// Environment variables whose values are masked from model and durable
+/// conversation content.
+///
+/// Variables whose names look secret (see [`is_secret_env_name`]) are masked
+/// automatically; `env` adds names the heuristic does not catch.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretsConfig {
     #[serde(default)]
     pub env: Vec<String>,
+    /// Automatic masking of secret-looking variable names. On unless set to
+    /// `false`, and only the global config may turn it off: a workspace
+    /// override cannot weaken masking for itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
 }
 
 impl SecretsConfig {
@@ -389,6 +397,70 @@ fn resolve_secret_env_entries(
         }
     }
     Ok(entries)
+}
+
+/// Name fragments that mark an environment variable as secret.
+const SECRET_NAME_TERMS: &[&str] = &[
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE",
+    "AUTH",
+];
+
+/// Names that match [`SECRET_NAME_TERMS`] but are well-known non-secrets.
+/// Masking them only hides useful values (such as socket paths) from the
+/// model.
+const NON_SECRET_ENV_NAMES: &[&str] = &["SSH_AUTH_SOCK"];
+
+/// Whether an environment variable name looks like it holds a secret.
+///
+/// Matching is per `_`-separated segment rather than by substring, so
+/// `CARGO_PKG_AUTHORS` or `KEYMAP` are not caught. A segment matches when it
+/// ends with a term, optionally plural, which keeps joined spellings such as
+/// `APIKEY`, `AUTHTOKEN`, or `CREDENTIALS` covered.
+fn is_secret_env_name(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    if NON_SECRET_ENV_NAMES.contains(&name.as_str()) {
+        return false;
+    }
+    name.split('_').any(|segment| {
+        let singular = segment.strip_suffix('S').unwrap_or(segment);
+        SECRET_NAME_TERMS
+            .iter()
+            .any(|term| segment.ends_with(term) || singular.ends_with(term))
+    })
+}
+
+/// Add masking entries for every variable in `vars` whose name looks secret.
+///
+/// Unlike `[secrets].env`, nothing here fails startup: the user never named
+/// these variables, so a non-Unicode value, a value shorter than the masker
+/// minimum (`true`, `1`), or an absolute path (credential *file* locations,
+/// which are not secrets themselves) is skipped quietly. Names already
+/// present keep their explicit entry. Variables are visited in name order so
+/// placeholders are stable across launches.
+fn add_auto_secret_entries(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    entries: &mut Vec<(String, String)>,
+) {
+    let mut candidates: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, value)| {
+            is_secret_env_name(name)
+                && value.len() >= agent::secrets::MIN_SECRET_BYTES
+                && !Path::new(value).is_absolute()
+        })
+        .collect();
+    candidates.sort();
+    for (name, value) in candidates {
+        if !entries.iter().any(|(existing, _)| *existing == name) {
+            entries.push((name, value));
+        }
+    }
 }
 
 fn resolve_subagents(config: &SubagentConfig) -> SubagentPolicy {
@@ -680,6 +752,10 @@ fn load_layered_file_config(
         if trusted {
             let mut overlay = read_config_table(workspace)?;
             overlay.remove("trust_workspace_config");
+            // Only the global layer may disable automatic secret masking.
+            if let Some(toml::Value::Table(secrets)) = overlay.get_mut("secrets") {
+                secrets.remove("auto");
+            }
             tracing::debug!(path = %workspace.display(), "applying workspace config");
             merge_config_tables(&mut document, overlay);
             state = WorkspaceConfigState::Loaded(workspace.to_owned());
@@ -1815,6 +1891,9 @@ impl Config {
             .transpose()?
             .unwrap_or_default();
         custom_providers::add_secret_entries(&file.providers, &mut secret_entries);
+        if file.secrets.as_ref().and_then(|secrets| secrets.auto) != Some(false) {
+            add_auto_secret_entries(std::env::vars_os(), &mut secret_entries);
+        }
         let secret_masker =
             Arc::new(SecretMasker::new(secret_entries).map_err(|error| anyhow!(error))?);
         if secret_masker.mask_text(&model) != model
@@ -3105,6 +3184,7 @@ future_server_key = "keep"
         let original = FileConfig {
             secrets: Some(SecretsConfig {
                 env: vec!["DEPLOY_TOKEN".into(), "_PRIVATE_KEY".into()],
+                auto: None,
             }),
             ..FileConfig::default()
         };
@@ -3120,6 +3200,7 @@ future_server_key = "keep"
             let error = FileConfig {
                 secrets: Some(SecretsConfig {
                     env: names.into_iter().map(str::to_owned).collect(),
+                    auto: None,
                 }),
                 ..FileConfig::default()
             }
@@ -3128,6 +3209,86 @@ future_server_key = "keep"
             .to_string();
             assert!(error.contains("[secrets].env"), "{error}");
         }
+    }
+
+    #[test]
+    fn secret_like_env_names_match_whole_segments() {
+        for name in [
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "GOOGLE_CREDENTIALS",
+            "MY_PRIVATE_KEY",
+            "APIKEY",
+            "AUTHTOKEN",
+            "github_token",
+        ] {
+            assert!(is_secret_env_name(name), "{name} should be masked");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "KEYMAP",
+            "SSH_AUTH_SOCK",
+            "CARGO_PKG_AUTHORS",
+            "GIT_AUTHOR_NAME",
+            "XAUTHORITY",
+        ] {
+            assert!(!is_secret_env_name(name), "{name} should not be masked");
+        }
+    }
+
+    #[test]
+    fn auto_secret_entries_skip_weak_values_and_keep_explicit_entries() {
+        use std::ffi::OsString;
+        let mut entries = vec![("GITHUB_TOKEN".to_owned(), "explicit-value".to_owned())];
+        let vars = [
+            ("GITHUB_TOKEN", "auto-value"),
+            ("AWS_SECRET_ACCESS_KEY", "auto-access-key"),
+            ("SHORT_TOKEN", "true"),
+            ("KEY_FILE", "/run/secrets/deploy"),
+            ("PLAIN", "not-a-secret-name"),
+        ];
+        let mut vars: Vec<(OsString, OsString)> = vars
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        // Non-Unicode values are skipped instead of failing startup. Only
+        // representable on Unix, where OsString can hold arbitrary bytes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            vars.push(("NON_UNICODE_TOKEN".into(), OsString::from_vec(vec![0xff])));
+        }
+        add_auto_secret_entries(vars, &mut entries);
+        assert_eq!(
+            entries,
+            vec![
+                ("GITHUB_TOKEN".to_owned(), "explicit-value".to_owned()),
+                (
+                    "AWS_SECRET_ACCESS_KEY".to_owned(),
+                    "auto-access-key".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_config_cannot_disable_auto_secret_masking() {
+        let directory = tempfile::tempdir().unwrap();
+        let global = directory.path().join("global.toml");
+        let workspace = workspace_config_path(&directory.path().join("project"));
+
+        write(&global, "[secrets]\nauto = true\n");
+        write(&workspace, "[secrets]\nauto = false\nenv = [\"MYTHING\"]\n");
+        let config = load_layered_file_config(&global, Some(&workspace), true, None)
+            .unwrap()
+            .0;
+        let secrets = config.secrets.unwrap();
+        assert_eq!(secrets.auto, Some(true));
+        // The workspace can still add explicit names.
+        assert_eq!(secrets.env, vec!["MYTHING".to_owned()]);
     }
 
     #[test]
