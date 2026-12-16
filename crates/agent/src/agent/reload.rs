@@ -130,10 +130,8 @@ impl Agent {
             };
         }
 
-        let selection = codemode.map(ToOwned::to_owned);
-        let snapshot = self.tools.disable_codemode();
-        // An empty server list disconnects everything without starting a
-        // runtime at all.
+        // Connect before touching the registry: a required server that fails
+        // to start must leave codemode and the previous tools untouched.
         let new_runtime = if servers.is_empty() {
             None
         } else {
@@ -152,6 +150,8 @@ impl Agent {
             }
             Some(runtime)
         };
+        let selection = codemode.map(ToOwned::to_owned);
+        let snapshot = self.tools.disable_codemode();
         if let Err(error) = self.swap_in_runtime(new_runtime, snapshot, selection).await {
             return Err(format!(
                 "MCP reload failed, keeping previous servers: {error}"

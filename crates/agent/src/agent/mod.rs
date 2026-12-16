@@ -1884,6 +1884,35 @@ done
     }
 
     #[tokio::test]
+    async fn failed_mcp_config_reload_keeps_codemode_enabled() {
+        let log: ProbeLog = Arc::default();
+        let mut agent = Agent::new(
+            Arc::new(MockProvider {
+                calls: AtomicUsize::new(0),
+                scripts: vec![],
+                error_kind: MockErrorKind::Stream,
+            }),
+            ToolRegistry::try_new(vec![Box::new(ProbeTool::read_only("probe_a", &log))]).unwrap(),
+            "demo",
+            CancellationToken::new(),
+        );
+        let mut notes = Vec::new();
+        agent.reload_mcp(&[], Some(&[]), &mut notes).await.unwrap();
+        assert!(agent.tools.codemode_enabled());
+
+        // A changed config whose required server cannot start leaves the
+        // previous runtime and tools in place, so codemode must stay on too.
+        let broken = vec![stdio_server("docs", true)];
+        let error = agent
+            .reload_mcp(&broken, Some(&[]), &mut notes)
+            .await
+            .unwrap_err();
+        assert!(error.contains("keeping previous servers"), "{error}");
+        assert!(agent.tools.codemode_enabled());
+        assert!(agent.mcp_configs.is_empty());
+    }
+
+    #[tokio::test]
     async fn failed_or_missing_reload_reports_an_error() {
         let failing: Reloader = Arc::new(|| Err("parse config file x".into()));
         let events = run_reload(Some(failing)).await;
