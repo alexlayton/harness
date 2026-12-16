@@ -338,18 +338,29 @@ access; codemode does not make those servers a security sandbox.
 
 ## Secret masking
 
-Harness can replace explicitly configured environment-variable values before
-conversation content is sent to a model or stored in a new session event:
+Harness replaces environment-variable values that look secret before
+conversation content is sent to a model or stored in a new session event. The
+matching is automatic, and the configuration is additive:
 
 ```toml
 [secrets]
-env = ["DEPLOY_TOKEN", "AWS_SECRET_ACCESS_KEY"]
+env = ["MYTHING"]
 ```
 
-Harness resolves these variables once at startup. Startup fails if a configured
-variable is missing, is not valid Unicode, or contains fewer than eight bytes.
-The configuration stores names only. Resolved values stay in process memory and
-are not included in debug output.
+Any variable whose `_`-separated name segment ends in `KEY`, `SECRET`, `TOKEN`,
+`PASSWORD`, `CREDENTIAL`, `PRIVATE`, or `AUTH` (optionally plural) is masked,
+so `OPENAI_API_KEY`, `GITHUB_TOKEN`, `APIKEY`, and `GOOGLE_CREDENTIALS` all
+match while `KEYMAP`, `CARGO_PKG_AUTHORS`, and `XAUTHORITY` do not. Names in
+`env` are masked in addition to those. Set `auto = false` to mask only the
+names you list; only the global config may turn automatic masking off, a
+workspace override cannot.
+
+Harness resolves these variables once at startup from the environment it runs
+in. Automatic entries are skipped quietly when the value is not valid Unicode,
+contains fewer than eight bytes, or is an absolute path (credential *file*
+locations are not secrets). A name listed in `env` still fails startup if its
+value is missing or not valid Unicode. The configuration stores names only.
+Resolved values stay in process memory and are not included in debug output.
 
 The model sees stable placeholders such as
 `{{harness-secret:DEPLOY_TOKEN}}`. Harness can restore known placeholders in a

@@ -312,8 +312,11 @@ file-only tracing.
 Do not write API keys or OAuth credentials to configuration, session history,
 tool output, or logs.
 
-Opt-in exact-value masking is configured with environment-variable names under
-`[secrets]`. `harness` resolves the values once and injects an immutable masker
+Exact-value masking is configured with environment-variable names under
+`[secrets]`. Names that look secret (`*_KEY`, `*_TOKEN`, `*_SECRET`,
+`*_PASSWORD`, `*_CREDENTIAL`, `*_PRIVATE`, `*_AUTH` by name segment) are masked
+automatically unless the global config sets `auto = false`; `env` adds explicit
+names. `harness` resolves the values once and injects an immutable masker
 through `AgentBuilder`; `agent` masks provider traffic, new durable conversation
 content, and tool results. Opaque provider continuation items cannot be changed
 safely, so an item containing an exact secret is dropped as a unit. Only built-in
