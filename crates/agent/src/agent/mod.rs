@@ -116,6 +116,9 @@ pub struct Agent {
     /// Earliest time a failed automatic MCP reconnect may be retried, so a
     /// dead server cannot stall every model request in a turn loop.
     mcp_reconnect_after: Option<Instant>,
+    /// "Still unavailable" messages already shown to the user, so repeated
+    /// automatic reconnect attempts do not emit the same notice each time.
+    mcp_failure_notices: Vec<mcp::McpServerFailure>,
     /// Input messages received while a turn is running.  They are drained by
     /// `run` before the next turn starts.
     input: TurnInput,
@@ -289,6 +292,7 @@ impl Agent {
             mcp: McpSlot::default(),
             mcp_configs: Vec::new(),
             mcp_reconnect_after: None,
+            mcp_failure_notices: Vec::new(),
             input: TurnInput::default(),
             ephemeral_notes: Vec::new(),
             last_context_tokens: None,
@@ -1610,6 +1614,56 @@ done
         );
 
         // Nothing dead now: a second call does nothing.
+        agent
+            .reconnect_dead_mcp(&tx, &CancellationToken::new())
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_reconnect_is_backed_off() {
+        let mut agent = Agent::new(
+            Arc::new(MockProvider {
+                calls: AtomicUsize::new(0),
+                scripts: vec![],
+                error_kind: MockErrorKind::Stream,
+            }),
+            ToolRegistry::empty(),
+            "demo",
+            CancellationToken::new(),
+        );
+        let config = vec![fixture_server("alpha", "tool_a")];
+        let mut notes = Vec::new();
+        agent.reload_mcp(&config, None, &mut notes).await.unwrap();
+        let tool = mcp::normalized_tool_name("alpha", "tool_a");
+        let _ = agent
+            .tools
+            .execute(&tool, serde_json::json!({}), CancellationToken::new())
+            .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agent.unhealthy_mcp_servers(false).is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Point the retry at a missing binary so the reconnect attempt fails
+        // outright and arms the backoff.
+        agent.mcp_configs[0] = stdio_server("alpha", true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        agent
+            .reconnect_dead_mcp(&tx, &CancellationToken::new())
+            .await;
+        let first = match rx.try_recv() {
+            Ok(AgentEvent::Notice(message)) => message,
+            other => panic!("expected a failure notice, got {other:?}"),
+        };
+        assert!(
+            first.contains("reconnect failed") || first.contains("unavailable"),
+            "{first}"
+        );
+        assert!(agent.mcp_reconnect_after.is_some());
+
+        // Within the backoff window the call returns immediately and silently.
         agent
             .reconnect_dead_mcp(&tx, &CancellationToken::new())
             .await;

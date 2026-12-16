@@ -596,9 +596,11 @@ impl McpRuntime {
     }
 
     /// Names of servers that need a new connection: those whose transport
-    /// died since startup and, with `include_startup_failures`, optional
-    /// servers that never started. Name order.
-    pub fn unhealthy_servers(&self, include_startup_failures: bool) -> Vec<String> {
+    /// died since startup and, with `include_all`, optional servers that
+    /// failed to start and servers that announced a changed tool catalogue
+    /// (which is only refreshed by reconnecting). Name order. Detects a dead
+    /// transport here, so this may mark a server `Failed`.
+    pub fn unhealthy_servers(&self, include_all: bool) -> Vec<String> {
         let mut names: Vec<String> = self
             .servers
             .iter()
@@ -607,24 +609,28 @@ impl McpRuntime {
                     server.health.mark_failed();
                 }
                 server.health.status() == ServerStatus::Failed
+                    || (include_all && server.health.tools_stale())
             })
             .map(|server| server.name.clone())
             .collect();
-        if include_startup_failures {
+        if include_all {
             names.extend(self.failures.iter().map(|failure| failure.name.clone()));
         }
         names.sort();
+        names.dedup();
         names
     }
 
     /// Swap in the servers of `replacement`, a runtime connected for a subset
     /// of this one's names, replacing same-named connections and startup
-    /// failures. Returns a runtime holding the displaced connections so the
-    /// caller can shut them down outside any lock.
+    /// failures. Returns a runtime holding everything that was replaced, so
+    /// the caller can shut it down outside any lock, or merge it back to undo
+    /// the swap.
     ///
     /// A failure in `replacement` updates a recorded startup failure, but a
-    /// dead connection stays in place: its tools keep failing fast until a
-    /// later attempt succeeds.
+    /// server that is still connected in this runtime is left in place: its
+    /// tools keep failing fast and it stays eligible for another retry
+    /// instead of turning into a startup failure.
     pub fn merge(&mut self, mut replacement: McpRuntime) -> McpRuntime {
         let mut displaced = McpRuntime {
             servers: Vec::new(),
@@ -634,21 +640,71 @@ impl McpRuntime {
             if let Some(index) = self.servers.iter().position(|old| old.name == server.name) {
                 displaced.servers.push(self.servers.swap_remove(index));
             }
-            self.failures.retain(|failure| failure.name != server.name);
+            if let Some(index) = self.failures.iter().position(|old| old.name == server.name) {
+                displaced.failures.push(self.failures.swap_remove(index));
+            }
             self.servers.push(server);
         }
         for failure in std::mem::take(&mut replacement.failures) {
-            if let Some(existing) = self
-                .failures
-                .iter_mut()
-                .find(|existing| existing.name == failure.name)
+            if self
+                .servers
+                .iter()
+                .any(|server| server.name == failure.name)
             {
-                *existing = failure;
+                continue;
             }
+            if let Some(index) = self
+                .failures
+                .iter()
+                .position(|old| old.name == failure.name)
+            {
+                displaced.failures.push(self.failures.swap_remove(index));
+            }
+            self.failures.push(failure);
         }
         self.servers
             .sort_by(|left, right| left.name.cmp(&right.name));
+        self.failures
+            .sort_by(|left, right| left.name.cmp(&right.name));
         displaced
+    }
+
+    /// Undo a [`Self::merge`]: put the entries of `previous` (the runtime
+    /// `merge` returned) back verbatim, replacing whatever now holds those
+    /// names. Returns the entries that were replaced, for shutdown outside any
+    /// lock.
+    pub fn restore(&mut self, mut previous: McpRuntime) -> McpRuntime {
+        let mut replaced = McpRuntime {
+            servers: Vec::new(),
+            failures: Vec::new(),
+        };
+        for server in std::mem::take(&mut previous.servers) {
+            if let Some(index) = self.servers.iter().position(|old| old.name == server.name) {
+                replaced.servers.push(self.servers.swap_remove(index));
+            }
+            if let Some(index) = self.failures.iter().position(|old| old.name == server.name) {
+                replaced.failures.push(self.failures.swap_remove(index));
+            }
+            self.servers.push(server);
+        }
+        for failure in std::mem::take(&mut previous.failures) {
+            if let Some(index) = self.servers.iter().position(|old| old.name == failure.name) {
+                replaced.servers.push(self.servers.swap_remove(index));
+            }
+            if let Some(index) = self
+                .failures
+                .iter()
+                .position(|old| old.name == failure.name)
+            {
+                replaced.failures.push(self.failures.swap_remove(index));
+            }
+            self.failures.push(failure);
+        }
+        self.servers
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        self.failures
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        replaced
     }
 
     /// True when the server sent `tools/list_changed`; the registered tools
@@ -658,6 +714,8 @@ impl McpRuntime {
         Some(server.health.tools_stale())
     }
 
+    /// Register all discovered remote tools into a registry. The caller must
+    /// retain this runtime until every resulting agent tool call has completed.
     /// Register all discovered remote tools into a registry. The caller must
     /// retain this runtime until every resulting agent tool call has completed.
     pub fn register_into(&self, registry: &mut ToolRegistry) -> Result<(), McpError> {
@@ -2163,8 +2221,22 @@ done
             fixed.servers[0].name = "broken".into();
             let displaced = runtime.merge(fixed);
             assert!(displaced.servers.is_empty());
+            assert_eq!(
+                displaced.failures.len(),
+                1,
+                "the startup failure is displaced"
+            );
             assert!(runtime.failures().is_empty());
             assert!(runtime.unhealthy_servers(true).is_empty());
+
+            // Restoring the displaced runtime undoes the merge exactly: the
+            // startup failure is back and the live server is handed back.
+            let replaced = runtime.restore(displaced);
+            assert_eq!(replaced.servers.len(), 1);
+            assert!(replaced.failures().is_empty());
+            assert!(runtime.servers.is_empty());
+            assert_eq!(runtime.unhealthy_servers(true), ["broken"]);
+            replaced.shutdown().await;
             runtime.shutdown().await;
         }
 

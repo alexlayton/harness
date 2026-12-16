@@ -304,11 +304,13 @@ new MCP runtime before touching the registry, swaps tools via
 `ToolRegistry::remove_mcp_tools`, rebuilds codemode, and rolls back to the old
 runtime on failure; the runtime lives in a slot shared with `AssembledAgent` so
 shutdown closes whichever is current. With an unchanged server set, `/reload`
-reconnects only the servers whose transport died (or that failed to start) and
-merges the new connections into the running runtime, leaving healthy ones and
-their state alone. Between model requests the agent also reconnects dead
-servers on its own, backed off so a down server cannot stall a turn loop. Only
-`rtk` still needs a restart, and
+reconnects only the servers that need a new connection (dead transport, a
+startup failure, or an announced tool-list change), splicing the replacements
+into the running runtime and keeping healthy servers and their state. Each
+retried server is connected independently so a required one that is still down
+cannot discard the others' replacements. Between model requests the agent also
+reconnects dead servers, with failed attempts backed off 15s from the end of
+attempt, cancelling with the turn. Only `rtk` still needs a restart, and
 subagents keep their startup skills and context. OAuth credentials are stored separately in
 `auth.json`; API keys remain environment variables. Session roots can be
 changed with `HARNESS_SESSION_DIR` or `HARNESS_STATE_DIR`. `HARNESS_LOG` enables

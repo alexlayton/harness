@@ -7,10 +7,39 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// Minimum spacing between automatic MCP reconnects while the runtime still
-/// has dead servers, so one unreachable server cannot stall every model
-/// request.
+/// Minimum spacing between automatic MCP reconnect attempts while the runtime
+/// still has dead servers. Measured from the end of a failed attempt, so an
+/// unreachable or hanging server is retried at most once per window rather
+/// than on every model request.
 const MCP_RECONNECT_BACKOFF: Duration = Duration::from_secs(15);
+
+/// What one reconnect attempt changed.
+struct Reconnect {
+    /// Names that connected again and are now registered.
+    recovered: Vec<String>,
+    /// Names that were retried and are still down, with the server's message.
+    still_down: Vec<mcp::McpServerFailure>,
+}
+
+impl Reconnect {
+    /// One line per outcome, suitable for the `/reload` notice.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.recovered.is_empty() {
+            notes.push(format!(
+                "MCP server(s) `{}` reconnected",
+                self.recovered.join("`, `")
+            ));
+        }
+        for failure in &self.still_down {
+            notes.push(format!(
+                "MCP server `{}` is still unavailable: {}",
+                failure.name, failure.message
+            ));
+        }
+        notes
+    }
+}
 
 impl Agent {
     /// Apply everything in `settings` that is not a model selection and return
@@ -41,9 +70,10 @@ impl Agent {
     /// start leaves the old tools working. Registration is then undone from
     /// the old runtime if it fails part way.
     ///
-    /// When the server settings are unchanged, dead or startup-failed servers
-    /// are reconnected instead: `/reload` re-resolves the same config from
-    /// disk, so without this it would be a no-op after a mid-session
+    /// When the server settings are unchanged, servers that need a new
+    /// connection (dead transport, startup failure, or an announced tool-list
+    /// change) are reconnected instead: `/reload` re-resolves the same config
+    /// from disk, so without this it would be a no-op after a mid-session
     /// disconnect and the dead tools would last until harness restarts.
     pub(super) async fn reload_mcp(
         &mut self,
@@ -54,15 +84,39 @@ impl Agent {
         let mcp_changed = servers != self.mcp_configs.as_slice();
         let codemode_changed = codemode != self.tools.codemode_selection();
         if !mcp_changed {
+            // Reconnect whatever is unhealthy, then apply the codemode
+            // selection even if a reconnect failed: an edited selection must
+            // not be silently dropped because a server is down.
             let unhealthy = self.unhealthy_mcp_servers(true);
+            let mut error = None;
             if !unhealthy.is_empty() {
-                self.reconnect_mcp_servers(&unhealthy, notes).await?;
-                self.mcp_reconnect_after = None;
+                match self.reconnect_mcp_servers(&unhealthy).await {
+                    Ok(reconnect) => {
+                        self.mcp_reconnect_after = None;
+                        if !reconnect.recovered.is_empty() {
+                            self.push_ephemeral_note(format!(
+                                "MCP server(s) `{}` were reconnected by /reload and their tools work again.",
+                                reconnect.recovered.join("`, `")
+                            ));
+                        }
+                        notes.extend(reconnect.notes());
+                    }
+                    Err(failure) => error = Some(failure),
+                }
             }
-            if codemode_changed {
-                self.rebuild_codemode(codemode).await?;
+            if codemode_changed
+                && self.tools.codemode_selection() != codemode
+                && let Err(failure) = self.rebuild_codemode(codemode).await
+            {
+                return Err(match error {
+                    Some(error) => format!("{error}; {failure}"),
+                    None => failure,
+                });
             }
-            return Ok(());
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
 
         let selection = codemode.map(ToOwned::to_owned);
@@ -102,33 +156,46 @@ impl Agent {
     }
 
     /// Names of servers that need a new connection under the running config.
-    pub(super) fn unhealthy_mcp_servers(&self, include_startup_failures: bool) -> Vec<String> {
+    pub(super) fn unhealthy_mcp_servers(&self, include_all: bool) -> Vec<String> {
         let runtime = self
             .mcp
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         runtime
             .as_ref()
-            .map(|runtime| runtime.unhealthy_servers(include_startup_failures))
+            .map(|runtime| runtime.unhealthy_servers(include_all))
             .unwrap_or_default()
     }
 
     /// Reconnect only the named servers and splice them into the running
     /// runtime. Healthy servers keep their connections (and, for stdio, their
     /// processes and state).
-    async fn reconnect_mcp_servers(
-        &mut self,
-        names: &[String],
-        notes: &mut Vec<String>,
-    ) -> Result<(), String> {
+    ///
+    /// Replacements are merged into the slot first, then all MCP tools and
+    /// codemode are rebuilt from the merged runtime. Any registration or
+    /// codemode failure restores the displaced entries and re-registers the
+    /// previous runtime synchronously, so the registry and slot agree again
+    /// even if this future is dropped during shutdown. Retried servers are
+    /// connected as optional, so one that stays down does not discard the
+    /// others' replacements.
+    async fn reconnect_mcp_servers(&mut self, names: &[String]) -> Result<Reconnect, String> {
+        // Reconnect each server independently: a required server that is
+        // still down must not shut down the replacements that did connect.
+        // Failures are recorded per server in `failures()` instead.
         let selected: Vec<mcp::McpServerConfig> = self
             .mcp_configs
             .iter()
             .filter(|server| names.contains(&server.name))
-            .cloned()
+            .map(|server| mcp::McpServerConfig {
+                required: false,
+                ..server.clone()
+            })
             .collect();
         if selected.is_empty() {
-            return Ok(());
+            return Ok(Reconnect {
+                recovered: Vec::new(),
+                still_down: Vec::new(),
+            });
         }
         let mut replacement =
             mcp::McpRuntime::connect(&selected, self.tools.workspace_root(), self.cancel.clone())
@@ -137,35 +204,47 @@ impl Agent {
                     format!("MCP reconnect failed, keeping previous servers: {error}")
                 })?;
         replacement.mask_diagnostics(|text| self.secret_masker.mask_text(text));
-        for failure in replacement.failures() {
-            notes.push(format!(
-                "MCP server `{}` is still unavailable: {}",
-                failure.name, failure.message
-            ));
-        }
+        let still_down = replacement.failures().to_vec();
+        let recovered: Vec<String> = names
+            .iter()
+            .filter(|name| !still_down.iter().any(|failure| &failure.name == *name))
+            .cloned()
+            .collect();
 
         let selection = self.tools.codemode_selection().map(ToOwned::to_owned);
         let snapshot = self.tools.disable_codemode();
         self.tools.remove_mcp_tools();
-        let mut displaced = None;
-        let register_result = {
+        // Splice first, then register: the slot and registry must agree before
+        // anything fallible runs, so every failure path below puts the
+        // displaced entries back in the slot and re-registers the previous
+        // runtime. Both rollback steps are synchronous.
+        let displaced = {
             let mut guard = self
                 .mcp
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(runtime) = guard.as_mut() {
-                displaced = Some(runtime.merge(replacement));
-            } else {
-                *guard = Some(replacement);
+            match guard.as_mut() {
+                Some(runtime) => Some(runtime.merge(replacement)),
+                None => {
+                    *guard = Some(replacement);
+                    None
+                }
             }
+        };
+        let registered = {
+            let guard = self
+                .mcp
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .as_ref()
-                .expect("runtime present after merge")
-                .register_into(&mut self.tools)
+                .map(|runtime| runtime.register_into(&mut self.tools))
+                .unwrap_or(Ok(()))
         };
-        if let Err(error) = register_result {
-            self.restore_displaced(displaced).await;
-            self.rollback_mcp(snapshot);
+        if let Err(error) = registered {
+            let replaced = self.restore_displaced(displaced);
+            self.restore_registry(snapshot);
+            shutdown_runtime(replaced).await;
             return Err(format!(
                 "MCP reconnect failed, keeping previous tools: {error}"
             ));
@@ -173,33 +252,48 @@ impl Agent {
         if let Some(selection) = selection
             && let Err(error) = self.tools.enable_codemode(&selection)
         {
-            self.restore_displaced(displaced).await;
-            self.rollback_mcp(snapshot);
+            let replaced = self.restore_displaced(displaced);
+            self.restore_registry(snapshot);
+            shutdown_runtime(replaced).await;
             return Err(format!(
                 "MCP reconnect failed, keeping previous tools: {error}"
             ));
         }
+        // Everything succeeded; the displaced connections can be closed.
         shutdown_runtime(displaced).await;
-        Ok(())
+        Ok(Reconnect {
+            recovered,
+            still_down,
+        })
     }
 
-    /// Undo a [`mcp::McpRuntime::merge`]: put the displaced connections back
-    /// into the slot and shut down the connections that replaced them.
-    async fn restore_displaced(&mut self, displaced: Option<mcp::McpRuntime>) {
-        let Some(displaced) = displaced else {
-            return;
-        };
-        let replaced = {
-            let mut guard = self
-                .mcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match guard.as_mut() {
-                Some(runtime) => runtime.merge(displaced),
-                None => displaced,
-            }
-        };
-        shutdown_runtime(Some(replaced)).await;
+    /// Put the entries a [`mcp::McpRuntime::merge`] displaced back in the slot
+    /// and return the connections that replaced them, for shutdown outside any
+    /// lock. Synchronous so it runs even if the caller's future is dropped.
+    fn restore_displaced(&mut self, displaced: Option<mcp::McpRuntime>) -> Option<mcp::McpRuntime> {
+        let displaced = displaced?;
+        let mut guard = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(runtime) => Some(runtime.restore(displaced)),
+            None => Some(displaced),
+        }
+    }
+
+    /// Re-register the previous runtime's tools and codemode from `snapshot`.
+    fn restore_registry(&mut self, snapshot: tools::CodemodeSnapshot) {
+        self.tools.remove_mcp_tools();
+        let guard = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = guard.as_ref() {
+            let _ = runtime.register_into(&mut self.tools);
+        }
+        drop(guard);
+        self.tools.restore_codemode(snapshot);
     }
 
     /// Swap a freshly connected runtime into the slot and register its tools,
@@ -214,14 +308,14 @@ impl Agent {
         if let Some(runtime) = &new_runtime
             && let Err(error) = runtime.register_into(&mut self.tools)
         {
-            self.rollback_mcp(snapshot);
+            self.restore_registry(snapshot);
             shutdown_runtime(new_runtime).await;
             return Err(error.to_string());
         }
         if let Some(selection) = selection
             && let Err(error) = self.tools.enable_codemode(&selection)
         {
-            self.rollback_mcp(snapshot);
+            self.restore_registry(snapshot);
             shutdown_runtime(new_runtime).await;
             return Err(format!("codemode: {error}"));
         }
@@ -247,8 +341,9 @@ impl Agent {
     /// Reconnect MCP servers whose transport died during the session before
     /// the next model request, so the model does not keep hitting permanent
     /// "unavailable" errors. Optional servers that failed at startup are not
-    /// retried here, only on `/reload`. While a reconnect fails, retries are
-    /// spaced by [`MCP_RECONNECT_BACKOFF`] and cancelled with the turn.
+    /// retried here, only on `/reload`. Failed attempts are spaced by
+    /// [`MCP_RECONNECT_BACKOFF`] measured from the end of the attempt, and the
+    /// whole reconnect is cancelled with the turn.
     pub(crate) async fn reconnect_dead_mcp(
         &mut self,
         events: &mpsc::UnboundedSender<AgentEvent>,
@@ -263,49 +358,54 @@ impl Agent {
         {
             return;
         }
-        self.mcp_reconnect_after = Some(Instant::now() + MCP_RECONNECT_BACKOFF);
-        let mut notes = Vec::new();
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            result = self.reconnect_mcp_servers(&unhealthy, &mut notes) => result,
+            result = self.reconnect_mcp_servers(&unhealthy) => result,
         };
         match result {
-            Ok(()) if notes.is_empty() => {
-                let names = unhealthy.join("`, `");
+            Ok(reconnect) => {
+                // If any retried server is still down, wait out the backoff
+                // before trying again; otherwise the next drop starts fresh.
+                self.mcp_reconnect_after = (!reconnect.still_down.is_empty())
+                    .then(|| Instant::now() + MCP_RECONNECT_BACKOFF);
+                if !reconnect.recovered.is_empty() {
+                    let names = reconnect.recovered.join("`, `");
+                    send(
+                        events,
+                        AgentEvent::Notice(format!(
+                            "MCP server(s) `{names}` reconnected after a dropped connection"
+                        )),
+                    );
+                    self.push_ephemeral_note(format!(
+                        "MCP server(s) `{names}` dropped and were reconnected; their tools work again."
+                    ));
+                }
+                // Notify only when the set of failures or their messages
+                // changed; a server that stays down across backoff windows
+                // must not repeat the same notice every attempt.
+                for failure in &reconnect.still_down {
+                    if !self.mcp_failure_notices.contains(failure) {
+                        send(
+                            events,
+                            AgentEvent::Notice(format!(
+                                "MCP server `{}` is still unavailable: {}",
+                                failure.name,
+                                self.secret_masker.mask_text(&failure.message)
+                            )),
+                        );
+                    }
+                }
+                self.mcp_failure_notices = reconnect.still_down.clone();
+            }
+            Err(error) => {
+                self.mcp_reconnect_after = Some(Instant::now() + MCP_RECONNECT_BACKOFF);
                 send(
                     events,
-                    AgentEvent::Notice(format!(
-                        "MCP server(s) `{names}` reconnected after a dropped connection"
-                    )),
+                    AgentEvent::Notice(self.secret_masker.mask_text(&error)),
                 );
-                self.push_ephemeral_note(format!(
-                    "MCP server(s) `{names}` dropped and were reconnected; their tools work again."
-                ));
             }
-            Ok(()) => send(
-                events,
-                AgentEvent::Notice(self.secret_masker.mask_text(&notes.join("; "))),
-            ),
-            Err(error) => send(
-                events,
-                AgentEvent::Notice(self.secret_masker.mask_text(&error)),
-            ),
         }
-    }
-
-    /// Put the previous runtime's tools and codemode back after a failed swap.
-    fn rollback_mcp(&mut self, snapshot: tools::CodemodeSnapshot) {
-        self.tools.remove_mcp_tools();
-        let guard = self
-            .mcp
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(old) = guard.as_ref() {
-            let _ = old.register_into(&mut self.tools);
-        }
-        drop(guard);
-        self.tools.restore_codemode(snapshot);
     }
 }
 
