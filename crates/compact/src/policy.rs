@@ -10,8 +10,11 @@
 /// *agent* acts on (the trigger decision); the planner consumes the rest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionPolicy {
-    /// Auto-compact between turns when the trigger fires. `false` → manual
-    /// `/compact` only.
+    /// Auto-compact between turns when the trigger fires. Off by default:
+    /// summarizing loses detail, so it should be a deliberate `/compact`
+    /// unless the user opts in. Overflow recovery after a provider rejects
+    /// an oversized request still runs either way, so a long session is
+    /// never left unusable.
     pub auto: bool,
     /// Auto-compact trigger fraction of the context window (0.8 = 80%).
     pub threshold: f64,
@@ -33,7 +36,7 @@ pub struct CompactionPolicy {
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            auto: true,
+            auto: false,
             threshold: 0.80,
             reserve_tokens: 16_384,
             keep_recent_turns: 10,
@@ -88,8 +91,17 @@ mod tests {
     // `window_resolution_priority…`, plus the `config.rs` TOML-key
     // validation matrix) — the defaults themselves are covered there.
     #[test]
+    fn auto_compaction_is_off_by_default() {
+        assert!(!CompactionPolicy::default().auto);
+        assert!(!CompactionPolicy::default().should_auto_compact(u64::MAX, 128_000));
+    }
+
+    #[test]
     fn trigger_fires_past_threshold_minus_reserve() {
-        let policy = CompactionPolicy::default();
+        let policy = CompactionPolicy {
+            auto: true,
+            ..CompactionPolicy::default()
+        };
         // 128k window → trigger at 0.80*128k - 16k = 86_016.
         assert!(!policy.should_auto_compact(86_016, 128_000));
         assert!(policy.should_auto_compact(86_017, 128_000));

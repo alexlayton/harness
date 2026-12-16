@@ -217,6 +217,7 @@ mod tests {
             &[llm::Message::user("hi")],
         );
         let policy = crate::policy::CompactionPolicy {
+            auto: true,
             keep_recent_turns: 10,
             keep_recent_tokens: 20_000,
             ..crate::policy::CompactionPolicy::default()

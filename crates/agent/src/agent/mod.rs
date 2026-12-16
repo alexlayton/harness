@@ -4264,6 +4264,13 @@ done
         }
         drop(input_tx);
         Agent::new(provider.clone(), ToolRegistry::empty(), "demo", cancel)
+            // Auto-compaction is opt-in; these tests exercise the pre-turn
+            // trigger, so they opt in explicitly rather than relying on the
+            // default. Overflow recovery runs regardless.
+            .with_compaction(CompactionPolicy {
+                auto: true,
+                ..CompactionPolicy::default()
+            })
             .with_session(store.clone(), session)
             .unwrap()
             .run(input_rx, event_tx)
