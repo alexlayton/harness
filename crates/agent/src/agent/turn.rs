@@ -248,6 +248,10 @@ impl Agent {
         let mut overflow_recoveries = 0;
         let mut tool_rounds = 0usize;
         loop {
+            // A server that died mid-turn (crash, dropped HTTP session) is
+            // reconnected here, before the next model request, so its tools
+            // do not stay permanently "unavailable" until harness restarts.
+            self.reconnect_dead_mcp(events, cancel).await;
             let tool_snapshot = self.tools.snapshot();
             let mut system = system_prompt_with_workspace_context(
                 &self.tools.workspace_root().display().to_string(),
