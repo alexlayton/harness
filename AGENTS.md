@@ -67,7 +67,10 @@ Solo project, so PRs are for risk, not for human review.
 - **Pre-push hook**: enable once per clone with
   `git config core.hooksPath scripts/hooks`. It runs fmt, clippy
   (`-D warnings`) and tests, replacing the pre-merge CI run. Bypass only in
-  emergencies with `--no-verify`.
+  emergencies with `--no-verify`. The hook unsets Git's repository-local
+  variables before running cargo (tests create scratch repositories) and picks
+  `PYO3_PYTHON` with `uv python find`, so uv must be on PATH unless you set
+  `PYO3_PYTHON` yourself.
 - **`main` ruleset** blocks force-push, deletion and merge commits. There are
   no required checks or required PRs, deliberately, so direct pushes work.
 - **CI** runs on PRs and on `main`, skips docs-only changes, and cancels

@@ -18,17 +18,29 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
 done
 [ "$only_deletes" -eq 1 ] && exit 0
 
-# The Python bindings need >= 3.10 (abi3-py310); macOS's /usr/bin/python3 is
-# older, so prefer a newer interpreter on PATH unless the caller chose one.
+# Git exports repository-local variables (GIT_DIR, GIT_INDEX_FILE,
+# GIT_WORK_TREE, ...) to hooks. Tests that create scratch repositories and
+# shell out to git would otherwise operate on this repository instead, so
+# drop every one of them before running cargo.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+# The Python bindings need >= 3.10 (abi3-py310) and macOS's /usr/bin/python3
+# is older. Let uv pick the interpreter: inside this project `uv python find`
+# honours pyproject.toml's requires-python, so the hook and the Python package
+# agree on the version. An explicit PYO3_PYTHON still wins.
 if [ -z "${PYO3_PYTHON:-}" ]; then
-    for py in python3.14 python3.13 python3.12 python3.11 python3.10; do
-        if command -v "$py" >/dev/null 2>&1; then
-            PYO3_PYTHON="$(command -v "$py")"
-            export PYO3_PYTHON
-            break
-        fi
-    done
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "pre-push: uv not found; install it (https://docs.astral.sh/uv/) or set PYO3_PYTHON" >&2
+        exit 1
+    fi
+    if ! PYO3_PYTHON="$(uv python find)"; then
+        echo "pre-push: no Python matching requires-python; run 'uv python install' or set PYO3_PYTHON" >&2
+        exit 1
+    fi
+    export PYO3_PYTHON
 fi
+echo "pre-push: using PYO3_PYTHON=$PYO3_PYTHON" >&2
 
 echo "pre-push: cargo fmt" >&2
 cargo fmt --all --check

@@ -1436,9 +1436,17 @@ mod tests {
     #[tokio::test]
     async fn git_status_constraint_selects_changed_files() {
         let git = |dir: &Path, args: &[&str]| {
+            // Git exports GIT_DIR and friends to hooks; a scratch repository
+            // created under them would silently address the outer one instead.
             std::process::Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
                 .current_dir(dir)
                 .output()
                 .map(|output| output.status.success())

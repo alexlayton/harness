@@ -1022,6 +1022,10 @@ mod tests {
     async fn git_work_tree_available() -> bool {
         Command::new("git")
             .arg("status")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
