@@ -42,6 +42,8 @@ const K200: Option<u64> = Some(200_000);
 
 /// Supported models, newest first.
 pub(crate) const SUBSCRIPTION_MODELS: &[SubscriptionModel] = &[
+    model("claude-opus-5-6", None, true, true),
+    model("claude-sonnet-5-6", None, true, true),
     model("claude-opus-5-5", M, true, true),
     model("claude-sonnet-5-5", None, true, true),
     model("claude-haiku-5-5", None, true, true),

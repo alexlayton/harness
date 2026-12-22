@@ -40,6 +40,8 @@ fn block(p: &mut SubscriptionParser, index: u64, b: Value) {
 #[test]
 fn latest_opus_models_use_adaptive_max_effort() {
     for model in [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",

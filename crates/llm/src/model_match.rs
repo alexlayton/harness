@@ -442,6 +442,8 @@ mod tests {
     }
 
     const CLAUDE: &[&str] = &[
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",
@@ -651,13 +653,13 @@ mod tests {
                 ProviderPreference::default(),
             ))
         };
-        assert_eq!(pick("opus"), "anthropic-claude:claude-opus-5-5");
-        assert_eq!(pick("Opus"), "anthropic-claude:claude-opus-5-5");
-        assert_eq!(pick("sonnet"), "anthropic-claude:claude-sonnet-5-5");
+        assert_eq!(pick("opus"), "anthropic-claude:claude-opus-5-6");
+        assert_eq!(pick("Opus"), "anthropic-claude:claude-opus-5-6");
+        assert_eq!(pick("sonnet"), "anthropic-claude:claude-sonnet-5-6");
         // A partial version pins the major release and takes its newest minor.
         assert_eq!(pick("opus 4"), "anthropic-claude:claude-opus-4-8");
         assert_eq!(pick("opus4.5"), "anthropic-claude:claude-opus-4-5");
-        assert_eq!(pick("claude opus 5"), "anthropic-claude:claude-opus-5-5");
+        assert_eq!(pick("claude opus 5"), "anthropic-claude:claude-opus-5-6");
     }
 
     #[test]
@@ -807,8 +809,8 @@ mod tests {
             ids(&candidates),
             [
                 "anthropic-claude:claude-haiku-5-5",
-                "anthropic-claude:claude-opus-5-5",
-                "anthropic-claude:claude-sonnet-5-5",
+                "anthropic-claude:claude-opus-5-6",
+                "anthropic-claude:claude-sonnet-5-6",
             ]
         );
         // Preferences never settle a model ambiguity.

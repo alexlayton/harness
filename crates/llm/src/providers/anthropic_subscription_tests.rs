@@ -173,6 +173,8 @@ async fn catalog_reports_model_specific_context_limits_without_network() {
     );
     let models = p.list_models().await.unwrap();
     let expected = [
+        ("claude-opus-5-6", None),
+        ("claude-sonnet-5-6", None),
         ("claude-opus-5-5", Some(1_000_000)),
         ("claude-sonnet-5-5", None),
         ("claude-haiku-5-5", None),
@@ -203,7 +205,7 @@ async fn mock_posts_exact_agent_request_without_tools_and_parses_sse() {
     let p = provider(AuthStore::new(dir.path().join("auth.json")), endpoint);
     let models = p.list_models().await.unwrap();
     assert_eq!(models.len(), SUBSCRIPTION_MODELS.len());
-    assert_eq!(models[0].context_length, Some(1_000_000));
+    assert_eq!(models[0].id, "claude-opus-5-6");
     let mut stream = p.stream(&request()).await.unwrap();
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
