@@ -100,6 +100,14 @@ pub const COPILOT_MODELS: &[CopilotModel] = &[
         max_tokens: 64_000,
     },
     CopilotModel {
+        id: "claude-opus-5.6",
+        name: "Claude Opus 5.6",
+        dialect: Dialect::AnthropicMessages,
+        context_length: 1_000_000,
+        reasoning_supported: true,
+        max_tokens: 64_000,
+    },
+    CopilotModel {
         id: "claude-sonnet-4",
         name: "Claude Sonnet 4",
         dialect: Dialect::AnthropicMessages,
@@ -126,6 +134,14 @@ pub const COPILOT_MODELS: &[CopilotModel] = &[
     CopilotModel {
         id: "claude-sonnet-5",
         name: "Claude Sonnet 5",
+        dialect: Dialect::AnthropicMessages,
+        context_length: 1_000_000,
+        reasoning_supported: true,
+        max_tokens: 128_000,
+    },
+    CopilotModel {
+        id: "claude-sonnet-5.6",
+        name: "Claude Sonnet 5.6",
         dialect: Dialect::AnthropicMessages,
         context_length: 1_000_000,
         reasoning_supported: true,
