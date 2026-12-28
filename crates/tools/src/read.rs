@@ -127,12 +127,17 @@ impl ReadTool {
     /// skill path. Returns the components plus an optional pre-opened
     /// skill file (skill paths live outside the workspace handle).
     async fn resolve_components(&self, path: &str) -> Result<ReadTarget, String> {
+        let raw = PathBuf::from(path);
+        let expanded = expand_tilde(&raw);
+        let home_style = expanded != raw;
         if let Some(root) = self.workspace_root.as_deref() {
             // Workspace-relative (or absolute-but-inside) paths become
             // components for the handle-relative open below. Absolute
             // paths inside the root are relativized; anything else falls
-            // through to the skill allowlist.
-            let candidate = PathBuf::from(path);
+            // through to the skill allowlist. A `~`-leading path names a
+            // home location, never one inside the workspace, even when the
+            // root happens to contain a literal `~` directory.
+            let candidate = if home_style { expanded.clone() } else { raw };
             let as_relative = if candidate.is_absolute() {
                 candidate
                     .strip_prefix(root)
@@ -152,7 +157,7 @@ impl ReadTool {
             }
             // Fall back to the legacy validator for its precise
             // workspace-relative error messages (tests assert on them).
-            if resolve_workspace_path(path, root, false).await.is_ok() {
+            if !home_style && resolve_workspace_path(path, root, false).await.is_ok() {
                 return split_relative(path)
                     .map(ReadTarget::Workspace)
                     .map_err(|error| format!("cannot read {path}: {error}"));
@@ -166,7 +171,7 @@ impl ReadTool {
         // (`/var` -> `/private/var`) would otherwise never prefix-match.
         // Uncanonicalizable paths fall through to the external branch
         // below, which reports the OS error.
-        let raw_candidate = expand_tilde(&PathBuf::from(path));
+        let raw_candidate = expanded;
         if !raw_candidate.is_absolute() {
             return Err(format!("cannot read {path}: outside workspace"));
         }
@@ -754,6 +759,27 @@ mod tests {
         assert_eq!(output.images.len(), 1);
         assert_eq!(output.images[0].media_type, "image/png");
         assert!(output.content.contains("image/png"));
+    }
+
+    #[tokio::test]
+    async fn tilde_paths_resolve_to_home_not_the_workspace() {
+        use crate::skills::home_dir;
+
+        let Some(home) = home_dir() else {
+            return;
+        };
+        let dir = tempdir().unwrap();
+        // A literal `~` directory inside the workspace must not capture a
+        // home-relative read: `~/x` always means the home directory.
+        std::fs::create_dir(dir.path().join("~")).unwrap();
+        let tool = ReadTool::with_workspace_root(dir.path());
+        for (path, expected) in [("~/notes.md", home.join("notes.md")), ("~", home.clone())] {
+            match tool.resolve_components(path).await {
+                Ok(ReadTarget::External(resolved)) => assert_eq!(resolved, expected, "{path}"),
+                Ok(_) => panic!("{path} resolved inside the workspace instead of home"),
+                Err(message) => panic!("{path} failed to resolve: {message}"),
+            }
+        }
     }
 
     #[tokio::test]
