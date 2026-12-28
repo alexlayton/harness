@@ -8,6 +8,7 @@ use llm::ToolDefinition;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -333,10 +334,7 @@ impl Tool for BashTool {
 
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
-        let mut readers = ReaderTasks {
-            stdout: tokio::spawn(read_bounded_tail(stdout)),
-            stderr: tokio::spawn(read_bounded_tail(stderr)),
-        };
+        let mut readers = ReaderTasks::new(stdout, stderr);
 
         enum End {
             Exited(std::process::ExitStatus),
@@ -400,10 +398,9 @@ impl Tool for BashTool {
         let drain_deadline = tokio::time::Instant::now()
             .checked_add(DRAIN_TIMEOUT)
             .unwrap_or_else(tokio::time::Instant::now);
-        let (stdout, stderr) = tokio::join!(
-            drain_reader(&mut readers.stdout, drain_deadline),
-            drain_reader(&mut readers.stderr, drain_deadline)
-        );
+        let drain_stdout = drain_reader(&mut readers.stdout, drain_deadline);
+        let drain_stderr = drain_reader(&mut readers.stderr, drain_deadline);
+        let (stdout, stderr) = tokio::join!(drain_stdout, drain_stderr);
         let (stdout, stdout_lost) = stdout;
         let (stderr, stderr_lost) = stderr;
         let mut output = stdout.render();
@@ -496,37 +493,79 @@ enum EndReason {
     Finished,
 }
 
+/// One pipe's reader task and the capture it fills as it goes. Bytes are
+/// stored in the shared capture rather than returned at EOF, so a drain
+/// timeout (a detached descendant still holding the pipe) or a reader panic
+/// loses only what had not been read yet, not the command's whole output.
+struct PipeReader {
+    task: tokio::task::JoinHandle<()>,
+    capture: Arc<Mutex<TailCapture>>,
+}
+
 /// Await one reader under the shared drain deadline. The flag is true when
-/// the capture is missing (timeout or reader panic), not merely empty.
+/// the reader did not finish (timeout or panic), not merely when its capture
+/// is empty; the bytes read so far are always returned.
 async fn drain_reader(
-    handle: &mut tokio::task::JoinHandle<TailCapture>,
+    reader: &mut PipeReader,
     deadline: tokio::time::Instant,
 ) -> (TailCapture, bool) {
-    match tokio::time::timeout_at(deadline, &mut *handle).await {
-        Ok(Ok(capture)) => (capture, false),
-        _ => {
-            handle.abort();
-            (TailCapture::default(), true)
-        }
+    let finished = matches!(
+        tokio::time::timeout_at(deadline, &mut reader.task).await,
+        Ok(Ok(()))
+    );
+    if !finished {
+        reader.task.abort();
     }
+    let capture = lock_capture(&reader.capture).clone();
+    (capture, !finished)
 }
 
 /// Owns the asynchronous pipe readers. Tokio detaches a task when its
 /// `JoinHandle` is merely dropped, so the explicit abort-on-drop behavior is
 /// required when the bash execution future itself is cancelled or aborted.
 struct ReaderTasks {
-    stdout: tokio::task::JoinHandle<TailCapture>,
-    stderr: tokio::task::JoinHandle<TailCapture>,
+    stdout: PipeReader,
+    stderr: PipeReader,
+}
+
+impl ReaderTasks {
+    fn new(
+        stdout: impl AsyncRead + Unpin + Send + 'static,
+        stderr: impl AsyncRead + Unpin + Send + 'static,
+    ) -> Self {
+        let (stdout_pipe, stderr_pipe) = (
+            Arc::new(Mutex::new(TailCapture::default())),
+            Arc::new(Mutex::new(TailCapture::default())),
+        );
+        let stdout_task = tokio::spawn(read_bounded_tail(stdout, stdout_pipe.clone()));
+        let stderr_task = tokio::spawn(read_bounded_tail(stderr, stderr_pipe.clone()));
+        Self {
+            stdout: PipeReader {
+                task: stdout_task,
+                capture: stdout_pipe,
+            },
+            stderr: PipeReader {
+                task: stderr_task,
+                capture: stderr_pipe,
+            },
+        }
+    }
 }
 
 impl Drop for ReaderTasks {
     fn drop(&mut self) {
-        self.stdout.abort();
-        self.stderr.abort();
+        self.stdout.task.abort();
+        self.stderr.task.abort();
     }
 }
 
-#[derive(Default)]
+fn lock_capture(capture: &Mutex<TailCapture>) -> std::sync::MutexGuard<'_, TailCapture> {
+    // The reader only holds the lock while pushing a chunk, so a poisoned lock
+    // still has the bytes read before the panic.
+    capture.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[derive(Default, Clone)]
 struct TailCapture {
     bytes: Vec<u8>,
     omitted_lines: usize,
@@ -547,20 +586,21 @@ impl TailCapture {
     }
 }
 
-async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R) -> TailCapture {
-    let mut capture = TailCapture::default();
+async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R, capture: Arc<Mutex<TailCapture>>) {
     let mut chunk = [0u8; 8 * 1024];
     while let Ok(read) = reader.read(&mut chunk).await {
         if read == 0 {
             break;
         }
+        let mut capture = lock_capture(&capture);
         capture.bytes.extend_from_slice(&chunk[..read]);
         if capture.bytes.len() > MAX_BYTES {
             let drain = capture.bytes.len() - MAX_BYTES;
-            capture.omitted_lines += capture.bytes[..drain]
+            let omitted = capture.bytes[..drain]
                 .iter()
                 .filter(|&&byte| byte == b'\n')
                 .count();
+            capture.omitted_lines += omitted;
             capture.bytes.drain(..drain);
             capture.truncated = true;
         }
@@ -579,7 +619,6 @@ async fn read_bounded_tail<R: AsyncRead + Unpin>(mut reader: R) -> TailCapture {
             capture.truncated = true;
         }
     }
-    capture
 }
 
 /// Keep the tail of a command's output.  Shell commands often print the useful
@@ -778,23 +817,45 @@ mod tests {
     #[tokio::test]
     async fn drain_reader_flags_timeout_and_panic_as_lost_output() {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
-        let mut stuck = tokio::spawn(async {
-            std::future::pending::<()>().await;
-            TailCapture::default()
-        });
-        let (_, lost) = drain_reader(&mut stuck, deadline).await;
+        let stuck_capture = Arc::new(Mutex::new(TailCapture::default()));
+        let mut stuck = PipeReader {
+            task: tokio::spawn(std::future::pending::<()>()),
+            capture: stuck_capture.clone(),
+        };
+        lock_capture(&stuck_capture).bytes = b"partial".to_vec();
+        let (capture, lost) = drain_reader(&mut stuck, deadline).await;
         assert!(lost, "timed-out drain must be reported");
+        assert_eq!(
+            capture.bytes, b"partial",
+            "bytes read before the timeout must survive"
+        );
 
-        let mut panicked = tokio::spawn(async { panic!("reader died") });
-        let (_, lost) = drain_reader(&mut panicked, deadline).await;
+        let panic_capture = Arc::new(Mutex::new(TailCapture::default()));
+        let panic_writer = panic_capture.clone();
+        let mut panicked = PipeReader {
+            task: tokio::spawn(async move {
+                lock_capture(&panic_writer).bytes = b"before panic".to_vec();
+                tokio::task::yield_now().await;
+                panic!("reader died")
+            }),
+            capture: panic_capture,
+        };
+        let (capture, lost) = drain_reader(
+            &mut panicked,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
         assert!(lost, "panicked reader must be reported");
+        assert_eq!(capture.bytes, b"before panic");
 
-        let mut ok = tokio::spawn(async {
-            TailCapture {
-                bytes: b"hi".to_vec(),
-                ..TailCapture::default()
-            }
-        });
+        let ok_capture = Arc::new(Mutex::new(TailCapture {
+            bytes: b"hi".to_vec(),
+            ..TailCapture::default()
+        }));
+        let mut ok = PipeReader {
+            task: tokio::spawn(async {}),
+            capture: ok_capture,
+        };
         let (capture, lost) = drain_reader(
             &mut ok,
             tokio::time::Instant::now() + Duration::from_secs(5),
@@ -1333,7 +1394,7 @@ mod tests {
             .execute(
                 json!({
                     "command": format!(
-                        "HARNESS_BASH_HELPER_READY={} HARNESS_BASH_HELPER_MARKER={} HARNESS_BASH_HELPER_PID={} HARNESS_BASH_HELPER_DELAY=15 {} --exact bash::tests::detached_marker_helper --nocapture & while [ ! -f {} ]; do sleep 0.01; done; sleep 1; exit 0",
+                        "echo shell-stdout; echo shell-stderr >&2; HARNESS_BASH_HELPER_READY={} HARNESS_BASH_HELPER_MARKER={} HARNESS_BASH_HELPER_PID={} HARNESS_BASH_HELPER_DELAY=15 {} --exact bash::tests::detached_marker_helper --nocapture & while [ ! -f {} ]; do sleep 0.01; done; sleep 1; exit 0",
                         shell_quote(&ready.display().to_string()),
                         shell_quote(&marker.display().to_string()),
                         shell_quote(&pid_file.display().to_string()),
@@ -1358,6 +1419,10 @@ mod tests {
             "{}",
             output.content
         );
+        // What the command printed before the deadline must survive it.
+        for expected in ["shell-stdout", "shell-stderr"] {
+            assert!(output.content.contains(expected), "{}", output.content);
+        }
         // The lower bound proves both pipes were actually held through the
         // drain (an early EOF would finish at ~1s); the upper bound proves
         // both streams shared one deadline instead of two sequential waits

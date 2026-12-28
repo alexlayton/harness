@@ -800,7 +800,8 @@ fall back to process-group cleanup; that path cannot contain a descendant that
 calls `setsid`. macOS has the same process-group limitation, and other
 platforms only guarantee direct child termination. Standard output and error
 drain concurrently under one shared one-second deadline, which bounds Harness
-waiting even on those best-effort paths.
+waiting even on those best-effort paths. If that deadline expires, output
+captured so far is kept and a warning notes that it may be incomplete.
 
 ## Project context and skills
 
