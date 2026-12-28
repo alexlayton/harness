@@ -102,7 +102,9 @@ jobs:
         include:
           - os: ubuntu-22.04
             python: "3.10"
-          - os: macos-latest
+          # Intel label: generic macOS labels request Apple-silicon runners,
+          # which GitHub frequently fails to allocate within 15 minutes.
+          - os: macos-15-intel
             python: "3.14"
     runs-on: ${{ matrix.os }}
     env:
@@ -156,7 +158,10 @@ jobs:
 
   macos-test:
     name: Test (macOS)
-    runs-on: macos-latest
+    # Intel label: generic macOS labels request Apple-silicon runners, which
+    # GitHub frequently fails to allocate within 15 minutes. Release artifacts
+    # still cover native Apple silicon on macos-15.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select stable Rust
