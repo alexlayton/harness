@@ -592,7 +592,7 @@ impl CrossTerm {
 
     /// Report status to the terminal with OSC 7501 (the Program Status
     /// Protocol). Terminals that do not know it ignore the sequence. Reports
-    /// are written at the start of a frame so they never split one, and the
+    /// are written at the end of a frame so they never split one, and the
     /// record is cleared on exit so no stale `done` outlives the process.
     pub fn enable_program_status(&mut self) {
         self.program_status = Some(program_status::Tracker::new());
@@ -2427,11 +2427,6 @@ impl CrossTerm {
         let cursor_abs = total - build.rows.len() + build.cursor_row;
 
         let mut buffer = String::new();
-        // OSC 7501 moves no cursor and draws nothing; leading the frame keeps
-        // it from splitting any of the frame's own escape sequences.
-        if let Some(report) = self.program_status.as_mut().and_then(|s| s.take_report()) {
-            buffer.push_str(&report);
-        }
         // Synchronized output keeps a tall frame from tearing, and autowrap is
         // off while it is written: a row the terminal measures wider than we
         // do is clipped instead of wrapping into an untracked row, which would
@@ -2507,6 +2502,17 @@ impl CrossTerm {
             let _ = write!(buffer, "{}", MoveRight(col));
         }
         buffer.push_str(FRAME_END);
+        // OSC 7501 moves no cursor and draws nothing. It follows the frame
+        // because the prompt mark above makes the terminal drop `working` and
+        // `idle` records: a report sent before it would be lost at once.
+        if let Some(status) = &mut self.program_status {
+            if prompt.is_some() {
+                status.prompt_marked();
+            }
+            if let Some(report) = status.take_report() {
+                buffer.push_str(&report);
+            }
+        }
 
         self.out
             .write_all(buffer.as_bytes())

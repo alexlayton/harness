@@ -198,6 +198,16 @@ impl Tracker {
         Some(report)
     }
 
+    /// A shell-prompt mark (OSC 133 A) was written. Terminals drop `working`
+    /// and may drop `idle` records there, so those must be sent again. `done`
+    /// and `error` survive the mark, and repeating them would revive a result
+    /// the user has already seen.
+    pub fn prompt_marked(&mut self) {
+        if matches!(self.state, State::Working | State::Idle) {
+            self.sent = None;
+        }
+    }
+
     /// The report that removes this program's record on exit, so no stale
     /// `done` is left behind. `None` if nothing was ever reported.
     pub fn clear_report(&mut self) -> Option<String> {
@@ -286,6 +296,32 @@ mod tests {
         tracker.progress();
         tracker.finish_turn();
         assert!(tracker.take_report().unwrap().contains("state=done"));
+    }
+
+    #[test]
+    fn prompt_mark_resends_only_the_states_it_drops() {
+        let mut tracker = Tracker::new();
+        tracker.take_report();
+        tracker.prompt_marked();
+        assert!(tracker.take_report().unwrap().contains("state=idle"));
+
+        tracker.start_work();
+        tracker.take_report();
+        tracker.prompt_marked();
+        assert!(tracker.take_report().unwrap().contains("state=working"));
+        assert!(tracker.take_report().is_none());
+
+        tracker.finish_turn();
+        tracker.take_report();
+        tracker.prompt_marked();
+        assert!(tracker.take_report().is_none());
+
+        tracker.start_work();
+        tracker.fail("boom");
+        tracker.finish_turn();
+        tracker.take_report();
+        tracker.prompt_marked();
+        assert!(tracker.take_report().is_none());
     }
 
     #[test]
