@@ -1686,13 +1686,14 @@ chunk=$(printf '%01000d' 0 | tr '0' x)
 single_huge() {
     prefix=$1
     suffix=$2
-    payload=
-    i=0
-    while [ "$i" -lt 1200 ]; do
-        payload=$payload$chunk
-        i=$((i + 1))
+    # Build one huge payload by doubling. Appending a 1KB chunk 1200 times is
+    # quadratic in POSIX sh (~1.7s here) and made these tests hit the server
+    # request timeouts on slower CI runners.
+    payload=$chunk
+    while [ ${#payload} -lt 1200000 ]; do
+        payload=$payload$payload
     done
-    printf '%s%s%s\n' "$prefix" "$payload" "$suffix"
+    printf '%s%s%s\n' "$prefix" "$(printf '%s' "$payload" | head -c 1200000)" "$suffix"
 }
 chunked_huge() {
     prefix=$1
