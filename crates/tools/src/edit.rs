@@ -21,6 +21,15 @@ const MAX_DIFF_CELLS: usize = 1_000_000;
 const DIFF_CONTEXT_LINES: usize = 2;
 const MAX_DIFF_LINE_BYTES: usize = 400;
 const MAX_DIFF_OUTPUT_BYTES: usize = 12 * 1024;
+/// Most line comparisons (file lines × oldText lines) spent on finding the
+/// closest match for a failed edit; beyond it the error carries no hint.
+const MAX_HINT_CELLS: usize = 8_000_000;
+/// Bytes that must agree before a region counts as a near match. Shared
+/// braces and blank lines alone would point the model at the wrong place.
+const MIN_HINT_MATCH_BYTES: usize = 12;
+const HINT_LINES_BEFORE: usize = 1;
+const HINT_LINES_AFTER: usize = 4;
+const MAX_HINT_LINE_BYTES: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Edit {
@@ -460,7 +469,12 @@ fn apply_edits_exact(content: &str, edits: &[Edit], path: &str) -> Result<Applie
     for (index, edit) in edits.iter().enumerate() {
         let occurrences = match_positions(content, &edit.old_text);
         let Some(&first) = occurrences.first() else {
-            return Err(not_found_error(path, index, edits.len()));
+            let mut message = not_found_error(path, index, edits.len());
+            if let Some(hint) = closest_match_hint(content, &edit.old_text) {
+                message.push('\n');
+                message.push_str(&hint);
+            }
+            return Err(message);
         };
         if occurrences.len() > 1 {
             return Err(duplicate_error(path, index, edits.len(), occurrences.len()));
@@ -546,6 +560,108 @@ fn not_found_error(path: &str, index: usize, total: usize) -> String {
             "Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines."
         )
     }
+}
+
+/// Describe where the file comes closest to `old_text`, so a failed edit can
+/// be corrected without rereading the file. This only informs the error:
+/// matching itself stays exact.
+///
+/// The closest region is the longest run of consecutive lines both sides
+/// share, ignoring surrounding whitespace. Lines are printed as they are
+/// rather than escaped, so secret masking still recognizes their content.
+fn closest_match_hint(content: &str, old_text: &str) -> Option<String> {
+    let file = content.split('\n').collect::<Vec<_>>();
+    let old = old_text.split('\n').collect::<Vec<_>>();
+    if file.len().saturating_mul(old.len()) > MAX_HINT_CELLS {
+        return None;
+    }
+    let (file_start, old_start) = longest_shared_run(&file, &old)?;
+
+    // Line both sides up on that run and find the nearest line that differs:
+    // downwards first, then upwards. Going outwards matters because a line
+    // added or removed on one side misaligns everything beyond it.
+    // oldText may start or end partway through a line.
+    let last = old.len() - 1;
+    let file_line = |index: usize| (file_start + index).checked_sub(old_start);
+    let differs = |index: &usize| {
+        let Some(line) = file_line(*index).and_then(|line| file.get(line)) else {
+            return true;
+        };
+        match *index {
+            0 => !line.ends_with(old[0]),
+            index if index == last => !line.starts_with(old[index]),
+            index => *line != old[index],
+        }
+    };
+    let index = (old_start..old.len())
+        .find(differs)
+        .or_else(|| (0..old_start).rev().find(differs))?;
+    let Some(line) = file_line(index) else {
+        return Some(format!(
+            "Closest match: the file starts at oldText line {}; the lines before it are not there.",
+            index + 2
+        ));
+    };
+    let Some(actual) = file.get(line) else {
+        return Some(format!(
+            "Closest match: the file ends at line {}, before oldText line {}.",
+            file.len(),
+            index + 1
+        ));
+    };
+
+    let reason = if actual.trim() != old[index].trim() {
+        ""
+    } else if actual.ends_with('\r') && !old[index].ends_with('\r') {
+        " only in its line ending (the file uses CRLF)"
+    } else {
+        " only in whitespace"
+    };
+    let mut hint = format!(
+        "Closest match: file line {} differs from oldText line {}{reason}.\noldText line {}:\n{}\nFile:",
+        line + 1,
+        index + 1,
+        index + 1,
+        truncate_utf8(old[index], MAX_HINT_LINE_BYTES),
+    );
+    let shown = line.saturating_sub(HINT_LINES_BEFORE)..file.len().min(line + HINT_LINES_AFTER + 1);
+    for number in shown {
+        hint.push_str(&format!(
+            "\n{}: {}",
+            number + 1,
+            truncate_utf8(file[number].trim_end_matches('\r'), MAX_HINT_LINE_BYTES)
+        ));
+    }
+    Some(hint)
+}
+
+/// Start (file line, oldText line) of the run of consecutive lines that agree
+/// on the most bytes once trimmed; the earliest one wins a tie.
+fn longest_shared_run(file: &[&str], old: &[&str]) -> Option<(usize, usize)> {
+    let old = old.iter().map(|line| line.trim()).collect::<Vec<_>>();
+    // Per oldText line, the run ending there: (matched bytes, line count).
+    let mut runs = vec![(0usize, 0usize); old.len()];
+    let mut best = (MIN_HINT_MATCH_BYTES - 1, None);
+    for (file_index, line) in file.iter().enumerate() {
+        let line = line.trim();
+        // Backwards, so runs[old_index - 1] still describes the previous line.
+        for old_index in (0..old.len()).rev() {
+            if line != old[old_index] {
+                runs[old_index] = (0, 0);
+                continue;
+            }
+            let (bytes, lines) = match old_index {
+                0 => (0, 0),
+                _ => runs[old_index - 1],
+            };
+            let run = (bytes + line.len(), lines + 1);
+            runs[old_index] = run;
+            if run.0 > best.0 {
+                best = (run.0, Some((file_index - lines, old_index - lines)));
+            }
+        }
+    }
+    best.1
 }
 
 fn duplicate_error(path: &str, index: usize, total: usize, occurrences: usize) -> String {
@@ -997,6 +1113,115 @@ mod tests {
         }];
         let result = apply_edits_exact(content, &edits, "file.txt").unwrap();
         assert_eq!(result.new_content, "first\r\nCHANGED\r\nthird\nfourth\r\n");
+    }
+
+    fn not_found(content: &str, old: &str) -> String {
+        let edits = [Edit {
+            old_text: old.into(),
+            new_text: "replacement".into(),
+        }];
+        apply_edits_exact(content, &edits, "file.txt").unwrap_err()
+    }
+
+    const HINT_FILE: &str =
+        "start\nfn alpha() {\n    let first = 1;\n    let second = 2;\n    finish();\n}\nend\n";
+
+    #[test]
+    fn not_found_points_at_the_first_differing_line() {
+        assert_eq!(
+            not_found(
+                HINT_FILE,
+                "fn alpha() {\n    let first = 1;\n    let second = 3;\n    finish();"
+            ),
+            "Could not find the exact text in file.txt. The old text must match exactly including all whitespace and newlines.\n\
+             Closest match: file line 4 differs from oldText line 3.\n\
+             oldText line 3:\n    let second = 3;\n\
+             File:\n3:     let first = 1;\n4:     let second = 2;\n5:     finish();\n6: }\n7: end\n8: "
+        );
+        // The first line can be the one that drifted, and oldText may start
+        // and end partway through a line.
+        let error = not_found(HINT_FILE, "fn beta() {\n    let first = 1;\n    let sec");
+        assert!(
+            error.contains("file line 2 differs from oldText line 1."),
+            "{error}"
+        );
+        let error = not_found(
+            HINT_FILE,
+            "alpha() {\n    let first = 9;\n    let second = 2;\n    fin",
+        );
+        assert!(
+            error.contains("file line 3 differs from oldText line 2."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn not_found_hint_stays_aligned_when_a_line_was_removed() {
+        // oldText still has a line the file lost, above the shared run.
+        let error = not_found(
+            HINT_FILE,
+            "start\nfn alpha() {\n    removed();\n    let first = 1;\n    let second = 2;\n    finish();",
+        );
+        assert!(
+            error.contains("file line 2 differs from oldText line 3."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn not_found_names_whitespace_and_line_ending_differences() {
+        let error = not_found(HINT_FILE, "fn alpha() {\n  let first = 1;\n");
+        assert!(
+            error.contains("file line 3 differs from oldText line 2 only in whitespace."),
+            "{error}"
+        );
+        let error = not_found(
+            "let first = 1;\r\nlet second = 2;\r\n",
+            "let first = 1;\nlet second = 2;",
+        );
+        assert!(
+            error.contains("only in its line ending (the file uses CRLF)"),
+            "{error}"
+        );
+        assert!(!error.contains('\r'), "{error:?}");
+    }
+
+    #[test]
+    fn not_found_hint_handles_file_edges() {
+        let error = not_found(
+            "let last_line = 1;",
+            "let last_line = 1;\nlet missing = 2;\n",
+        );
+        assert!(
+            error.ends_with("the file ends at line 1, before oldText line 2."),
+            "{error}"
+        );
+        // oldText lines that would fall before the file starts.
+        let error = not_found(
+            "let first_line = 1;\nlet second = 2;",
+            "gone\ngone\nlet first_line = 1;\nlet second = 2;",
+        );
+        assert!(
+            error.contains("the file starts at oldText line 3;"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn not_found_has_no_hint_without_a_substantial_match() {
+        for old in ["unrelated", "}\n}\n", "fn other() {\n    nothing();\n}\n"] {
+            let error = not_found(HINT_FILE, old);
+            assert!(!error.contains("Closest match"), "{old:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn not_found_hint_is_bounded() {
+        let long = "x".repeat(50_000);
+        let content = format!("let shared_line = 1;\n{long}\n{long}\n{long}\n");
+        let error = not_found(&content, &format!("let shared_line = 1;\n{long}y\n"));
+        assert!(error.contains("Closest match"), "{error}");
+        assert!(error.len() < 2_000, "{}", error.len());
     }
 
     #[test]
