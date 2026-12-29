@@ -611,8 +611,8 @@ fn search_sync(
         }
         let unseen = result.total_matched.saturating_sub(result.items.len());
 
-        // Paths are only rendered for scope checks and for the results kept,
-        // not for every candidate in the window.
+        // Candidates' paths are rendered for the scope check and once more
+        // as the cached sort key; the kept results render them again.
         let mut candidates = Vec::with_capacity(result.items.len());
         for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
             if cancel.is_cancelled() {
@@ -630,10 +630,10 @@ fn search_sync(
         }
         // FFF orders by total and breaks ties by newest mtime; tie-break on
         // path instead so equal matches keep a stable, predictable order.
-        candidates.sort_by(|(a, _, a_total), (b, _, b_total)| {
-            b_total
-                .cmp(a_total)
-                .then_with(|| item_path(a, picker).cmp(&item_path(b, picker)))
+        // Ties are only resolved among the fetched window: a tie group wider
+        // than the window is still paged by mtime first.
+        candidates.sort_by_cached_key(|(item, _, total)| {
+            (std::cmp::Reverse(*total), item_path(item, picker))
         });
         let candidates = candidates
             .into_iter()
