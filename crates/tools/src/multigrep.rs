@@ -1,5 +1,5 @@
 use super::{Concurrency, Tool, ToolOutput, ToolPrompt, ToolSpec};
-use crate::find::{FileSearchIndex, MAX_GREP_LIMIT, format_grep_output};
+use crate::find::{FileSearchIndex, MAX_GREP_CONTEXT, MAX_GREP_LIMIT, format_grep_output};
 use async_trait::async_trait;
 use llm::ToolDefinition;
 use serde_json::{Value, json};
@@ -60,7 +60,7 @@ impl Tool for MultiGrepTool {
                         "context": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 20,
+                            "maximum": MAX_GREP_CONTEXT,
                             "default": 0,
                             "description": "Context lines before and after matches"
                         }
@@ -118,8 +118,13 @@ impl Tool for MultiGrepTool {
         let context = match args.get("context") {
             None => 0,
             Some(value) => match value.as_u64() {
-                Some(value) if value <= 20 => value as usize,
-                _ => return error("multigrep", "context must be an integer between 0 and 20"),
+                Some(value) if value <= MAX_GREP_CONTEXT as u64 => value as usize,
+                _ => {
+                    return error(
+                        "multigrep",
+                        &format!("context must be an integer between 0 and {MAX_GREP_CONTEXT}"),
+                    );
+                }
             },
         };
         let offset = match args.get("offset") {
