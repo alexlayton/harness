@@ -1196,11 +1196,18 @@ pub(crate) fn format_grep_output(raw: GrepRawOutput, pattern: &str) -> String {
             raw.capped_files
         ));
     }
-    if raw.incomplete && !byte_truncated {
-        let resume = raw
-            .next_offset
-            .map(|offset| format!("call again with offset={offset} to continue, or "))
-            .unwrap_or_default();
+    if raw.incomplete {
+        // A size cut already hides the collected tail, so resuming from an
+        // offset would skip matches that were never shown. The incomplete
+        // warning itself must stay: a timed-out search may have skipped
+        // whole files and must not look complete.
+        let resume = if byte_truncated {
+            String::new()
+        } else {
+            raw.next_offset
+                .map(|offset| format!("call again with offset={offset} to continue, or "))
+                .unwrap_or_default()
+        };
         notices.push(format!(
             "search time budget reached before all files were searched; results may be \
              incomplete, {resume}narrow the path or pattern"
@@ -1809,7 +1816,9 @@ mod tests {
         };
         let output = format_grep_output(incomplete, "line");
         assert!(output.contains("output size limit reached"), "{output}");
+        assert!(output.contains("search time budget reached"), "{output}");
         assert!(!output.contains("offset=12"), "{output}");
+        assert!(output.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]
