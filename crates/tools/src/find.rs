@@ -1490,6 +1490,19 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "x").unwrap();
         }
+        // FFF breaks equal scores by newest mtime; make one match newer so
+        // the order must come from the path tie-break, not from write timing.
+        for (name, seconds) in [
+            ("registry.rs", 1_600_000_000),
+            ("registry_tests.rs", 1_600_000_100),
+        ] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(directory.path().join(name))
+                .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        }
         let index = FileSearchIndex::new(directory.path()).unwrap();
         let result = wait_for_results(&index, "registry").await;
         assert_eq!(
