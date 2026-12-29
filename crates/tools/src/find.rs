@@ -611,8 +611,8 @@ fn search_sync(
         }
         let unseen = result.total_matched.saturating_sub(result.items.len());
 
-        // Paths are only rendered for scope checks and for the results kept,
-        // not for every candidate in the window.
+        // Candidates' paths are rendered for the scope check and once more
+        // as the cached sort key; the kept results render them again.
         let mut candidates = Vec::with_capacity(result.items.len());
         for (item, score) in result.items.into_iter().zip(result.scores.iter()) {
             if cancel.is_cancelled() {
@@ -626,8 +626,19 @@ fn search_sync(
                     continue;
                 }
             }
-            candidates.push((item, fuzzy_relevance(score)));
+            candidates.push((item, fuzzy_relevance(score), score.total));
         }
+        // FFF orders by total and breaks ties by newest mtime; tie-break on
+        // path instead so equal matches keep a stable, predictable order.
+        // Ties are only resolved among the fetched window: a tie group wider
+        // than the window is still paged by mtime first.
+        candidates.sort_by_cached_key(|(item, _, total)| {
+            (std::cmp::Reverse(*total), item_path(item, picker))
+        });
+        let candidates = candidates
+            .into_iter()
+            .map(|(item, relevance, _)| (item, relevance))
+            .collect();
         let selected = select_relevant(candidates, requested_limit, unseen);
         if selected.weaker_omitted > 0
             && selected.items.len() < requested_limit
@@ -1478,6 +1489,19 @@ mod tests {
             let path = directory.path().join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "x").unwrap();
+        }
+        // FFF breaks equal scores by newest mtime; make one match newer so
+        // the order must come from the path tie-break, not from write timing.
+        for (name, seconds) in [
+            ("registry.rs", 1_600_000_000),
+            ("registry_tests.rs", 1_600_000_100),
+        ] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(directory.path().join(name))
+                .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
         }
         let index = FileSearchIndex::new(directory.path()).unwrap();
         let result = wait_for_results(&index, "registry").await;
