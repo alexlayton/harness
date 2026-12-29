@@ -21,6 +21,10 @@ pub const DEFAULT_FIND_LIMIT: usize = 100;
 pub const MAX_FIND_LIMIT: usize = 500;
 pub const DEFAULT_GREP_LIMIT: usize = 50;
 pub const MAX_GREP_LIMIT: usize = 500;
+/// Largest context window either side of a match. Models routinely ask for
+/// 30-75 lines around one hit in a file they named, so leave plenty of room;
+/// [`format_grep_output`] bounds the rendered size regardless.
+pub const MAX_GREP_CONTEXT: usize = 100;
 /// A pathological regex can spend minutes scanning a large tree; cap each
 /// grep call at a generous budget and return partial results with a notice.
 const GREP_TIME_BUDGET_MS: u64 = 10_000;
@@ -1168,16 +1172,23 @@ pub(crate) fn format_grep_output(raw: GrepRawOutput, pattern: &str) -> String {
                 .to_owned(),
         );
     }
+    // A size cut shows a prefix of the collected lines, so any `offset=N`
+    // resume would skip the matches that were cut; ask for a narrower search
+    // instead of offering a resume hint that loses results.
+    if byte_truncated {
+        notices.push(
+            "output size limit reached before every collected line was shown; narrow the pattern or path instead of continuing from an offset"
+                .to_owned(),
+        );
+    }
     if raw.has_more
+        && !byte_truncated
         && let Some(offset) = raw.next_offset
     {
         notices.push(format!(
             "limit reached: {} matches in {} file(s); more files remain, call again with offset={offset} to continue (same pattern and path), or narrow the pattern",
             raw.match_count, raw.file_count,
         ));
-    } else if byte_truncated {
-        notices
-            .push("output size limit reached; narrow the pattern to see fewer results".to_owned());
     }
     if raw.capped_files > 0 {
         notices.push(format!(
@@ -1185,7 +1196,7 @@ pub(crate) fn format_grep_output(raw: GrepRawOutput, pattern: &str) -> String {
             raw.capped_files
         ));
     }
-    if raw.incomplete {
+    if raw.incomplete && !byte_truncated {
         let resume = raw
             .next_offset
             .map(|offset| format!("call again with offset={offset} to continue, or "))
@@ -1759,6 +1770,46 @@ mod tests {
         assert!(output.contains(GREP_LINE_TRUNCATION));
         assert!(!output.contains("output size limit reached"));
         assert!(output.len() <= MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn size_cut_grep_does_not_offer_an_offset_that_skips_matches() {
+        let raw = GrepRawOutput {
+            lines: (0..600)
+                .map(|i| format!("file-{i}.rs:{i}:line {i} {}", "x".repeat(100)))
+                .collect(),
+            match_count: 600,
+            file_count: 600,
+            rendered_line_count: 600,
+            has_more: true,
+            incomplete: false,
+            next_offset: Some(600),
+            capped_files: 0,
+            regex_fallback_error: None,
+            literal_fallback: false,
+        };
+        let output = format_grep_output(raw, "line");
+        assert!(output.contains("output size limit reached"), "{output}");
+        assert!(!output.contains("offset=600"), "{output}");
+        assert!(output.len() <= MAX_OUTPUT_BYTES);
+
+        let incomplete = GrepRawOutput {
+            lines: (0..600)
+                .map(|i| format!("file-{i}.rs:{i}:line {i} {}", "x".repeat(100)))
+                .collect(),
+            match_count: 600,
+            file_count: 600,
+            rendered_line_count: 600,
+            has_more: false,
+            incomplete: true,
+            next_offset: Some(12),
+            capped_files: 0,
+            regex_fallback_error: None,
+            literal_fallback: false,
+        };
+        let output = format_grep_output(incomplete, "line");
+        assert!(output.contains("output size limit reached"), "{output}");
+        assert!(!output.contains("offset=12"), "{output}");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use super::{Concurrency, Tool, ToolOutput, ToolPrompt, ToolSpec};
-use crate::find::{DEFAULT_GREP_LIMIT, FileSearchIndex, MAX_GREP_LIMIT, format_grep_output};
+use crate::find::{
+    DEFAULT_GREP_LIMIT, FileSearchIndex, MAX_GREP_CONTEXT, MAX_GREP_LIMIT, format_grep_output,
+};
 use async_trait::async_trait;
 use fff_search::GrepMode;
 use llm::ToolDefinition;
@@ -62,7 +64,7 @@ impl Tool for GrepTool {
                         "context": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 20,
+                            "maximum": MAX_GREP_CONTEXT,
                             "default": 0,
                             "description": "Number of context lines before and after each match"
                         }
@@ -127,8 +129,13 @@ impl Tool for GrepTool {
         let context = match args.get("context") {
             None => 0,
             Some(value) => match value.as_u64() {
-                Some(value) if value <= 20 => value as usize,
-                _ => return error("grep", "context must be an integer between 0 and 20"),
+                Some(value) if value <= MAX_GREP_CONTEXT as u64 => value as usize,
+                _ => {
+                    return error(
+                        "grep",
+                        &format!("context must be an integer between 0 and {MAX_GREP_CONTEXT}"),
+                    );
+                }
             },
         };
         let offset = match args.get("offset") {
@@ -304,5 +311,62 @@ mod tests {
         assert!(!output.is_error, "{}", output.content);
         assert!(output.content.contains("src/a.rs:1:"));
         assert!(!output.content.contains("src/ab.rs"));
+    }
+
+    #[tokio::test]
+    async fn accepts_a_wide_context_window() {
+        let directory = tempdir().unwrap();
+        let source = (1..=201)
+            .map(|line| {
+                if line == 101 {
+                    "needle\n".to_owned()
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect::<String>();
+        std::fs::write(directory.path().join("a.txt"), source).unwrap();
+        let tool = GrepTool::new(Arc::new(FileSearchIndex::new(directory.path()).unwrap()));
+
+        let output = tool
+            .execute(
+                json!({"pattern": "needle", "path": "a.txt", "context": 75}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.content);
+        assert!(
+            output.content.contains("a.txt:101:needle"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("a.txt-26-line 26"),
+            "{}",
+            output.content
+        );
+        assert!(
+            output.content.contains("a.txt-176-line 176"),
+            "{}",
+            output.content
+        );
+        assert!(
+            !output.content.contains("a.txt-25-line 25"),
+            "{}",
+            output.content
+        );
+
+        let too_wide = tool
+            .execute(
+                json!({"pattern": "needle", "context": MAX_GREP_CONTEXT + 1}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(too_wide.is_error);
+        assert!(
+            too_wide.content.contains("between 0 and"),
+            "{}",
+            too_wide.content
+        );
     }
 }
