@@ -626,8 +626,19 @@ fn search_sync(
                     continue;
                 }
             }
-            candidates.push((item, fuzzy_relevance(score)));
+            candidates.push((item, fuzzy_relevance(score), score.total));
         }
+        // FFF orders by total and breaks ties by newest mtime; tie-break on
+        // path instead so equal matches keep a stable, predictable order.
+        candidates.sort_by(|(a, _, a_total), (b, _, b_total)| {
+            b_total
+                .cmp(a_total)
+                .then_with(|| item_path(a, picker).cmp(&item_path(b, picker)))
+        });
+        let candidates = candidates
+            .into_iter()
+            .map(|(item, relevance, _)| (item, relevance))
+            .collect();
         let selected = select_relevant(candidates, requested_limit, unseen);
         if selected.weaker_omitted > 0
             && selected.items.len() < requested_limit
