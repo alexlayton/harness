@@ -172,7 +172,7 @@ impl Tool for BashTool {
         ToolSpec {
             definition: ToolDefinition {
             name: "bash".into(),
-            description: "Run a shell command in the working directory. Returns bounded stdout and stderr tails. Optionally run in a workspace-relative directory via the dir argument (absolute paths outside the workspace are allowed too). Workspace cwd/path resolution is not an OS sandbox; shell commands can access paths allowed by the operating-system user.".into(),
+            description: "Run a shell command, starting in the workspace root. Returns bounded stdout and stderr tails. Optionally run in a workspace-relative directory via the dir argument (absolute paths outside the workspace are allowed too). Workspace cwd/path resolution is not an OS sandbox; shell commands can access paths allowed by the operating-system user.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -189,7 +189,7 @@ impl Tool for BashTool {
                 [
                     "Use bash for tests, builds, git, or when no dedicated tool applies. Use the available Monty tool for standalone Python calculations instead of launching Python with bash.".to_owned(),
                     "Prefer an available MCP tool over a CLI that does the same thing.".to_owned(),
-                    "Use dir for commands in subdirectories instead of cd.".to_owned(),
+                    "Bash commands already start in the workspace root, so never cd there; to run elsewhere, use dir instead of cd.".to_owned(),
                     "Combine independent inspection commands (ls, git status, cat of several files) into one bash call instead of one call each.".to_owned(),
                 ],
             ),
