@@ -204,10 +204,10 @@ exclusive. Limits: 15-second initialization/discovery and catalogue deadlines,
 stdio frame and HTTP SSE event is capped at 1 MiB before rmcp deserialization;
 at most 256 tools and 512 KiB of aggregate definitions per server; schemas
 bounded by depth, node count, and
-string/total size; output compacted and capped at 20 KiB. Structured JSON up to
-that limit is retained separately for codemode callbacks, with the server's
-optional output schema. Oversized structured values fall back to bounded display
-text. Tool-list changes require a new connection, and MCP tools are not passed
+string/total size; output compacted and capped at 20 KiB. Structured JSON
+is retained separately for codemode callbacks, with the server's
+optional output schema. Codemode returns values over 50 KiB as bounded display
+text with a note. Tool-list changes require a new connection, and MCP tools are not passed
 to subagents.
 
 The subagent schema lives in `tools`, while its runner lives in `agent` to
