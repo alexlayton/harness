@@ -188,6 +188,7 @@ default.
 [Search tools](#search-tools) for ranking, paging, and the files they write.
 `outline` uses Tree-sitter to show declarations and line ranges in supported
 source files (Rust, Python, Swift, Go, C, C++, JavaScript, and TypeScript).
+Like `read`, it accepts absolute paths outside the workspace.
 Use `read` for the relevant lines after finding a declaration.
 
 `python` runs standalone Monty snippets for calculations and data
@@ -304,8 +305,8 @@ starts with fresh state. There is no persistent REPL.
 
 MCP structured results reach Python as dictionaries, lists, or scalar values.
 MCP output schemas are included when the server supplies them. Structured MCP
-results larger than 20 KiB are omitted and the function returns bounded display
-text instead. Tools without structured results return strings; do not assume
+results larger than 50 KiB are omitted and the function returns bounded display
+text with a note instead. Tools without structured results return strings; do not assume
 that display text is JSON. Arguments must use JSON-compatible values, finite
 numbers, string dictionary keys, and signed 64-bit integers. Values are limited
 to 64 levels of nesting. A failed tool raises `RuntimeError` at its call site.

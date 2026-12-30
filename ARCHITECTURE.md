@@ -176,7 +176,7 @@ provider history. See `crates/tools/src/codemode.rs`,
 `crates/agent/src/codemode.rs`, and the tool-dispatch hooks.
 
 Dedicated path tools confine writes to the workspace and reject lexical or
-symlink escapes. `read` accepts absolute paths outside the workspace (a plain
+symlink escapes. `read` and `outline` accept absolute paths outside the workspace (a plain
 open plus a regular-file check, under the same text/line/byte limits), because
 the shell was never a sandbox and rejecting the read only pushed the model to
 `cat` the same file through `bash`. The shell is not a sandbox and can access anything available
