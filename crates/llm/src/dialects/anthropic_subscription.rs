@@ -224,6 +224,17 @@ fn normalize_id(id: &str) -> String {
 fn invalid(message: &str) -> LlmError {
     LlmError::Parse(format!("Anthropic subscription: {message}"))
 }
+/// Neutral name for a call to a tool this request did not offer, or `None`
+/// when the name could not be replayed to the API (`[A-Za-z0-9_-]{1,128}`,
+/// including the wire prefix that [`serialize`] adds back).
+fn unoffered_name(wire: &str) -> Option<&str> {
+    let name = wire.strip_prefix('_').unwrap_or(wire);
+    ((1..128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(name)
+}
 fn replay_blocks(data: &Value) -> Option<Vec<Value>> {
     let blocks = data.get("blocks")?.as_array()?;
     if blocks.is_empty()
@@ -250,6 +261,7 @@ pub(crate) struct SubscriptionParser {
     inner: AnthropicParser,
     blocks: BTreeMap<u64, Value>,
     names: HashMap<String, String>,
+    offers_tools: bool,
     started: bool,
     open: Option<u64>,
 }
@@ -263,7 +275,8 @@ impl SubscriptionParser {
         // Prompt guidance and codemode catalogues use original names. Accept
         // those too when the model omits our wire prefix, but only for tools
         // offered in this request. Exact wire names take precedence if a tool
-        // already starts with `_`; never strip prefixes from arbitrary names.
+        // already starts with `_`. Names that were not offered are handled when
+        // their block starts.
         for tool in &req.tools {
             names
                 .entry(tool.name.clone())
@@ -274,6 +287,7 @@ impl SubscriptionParser {
             blocks: BTreeMap::new(),
             started: false,
             open: None,
+            offers_tools: !req.tools.is_empty(),
             names,
         }
     }
@@ -310,6 +324,19 @@ impl StreamParser for SubscriptionParser {
                     return Err(invalid("overlapping or duplicate block"));
                 }
                 let block = &v["content_block"];
+                // A model sometimes calls a tool that was not offered, such as
+                // one reachable only inside codemode. Failing the stream would
+                // discard the whole response, so pass the call on: the registry
+                // decides what may run and answers this one with an ordinary
+                // tool error that the model can act on.
+                if self.offers_tools
+                    && block["type"] == "tool_use"
+                    && let Some(wire) = block["name"].as_str()
+                    && !self.names.contains_key(wire)
+                    && let Some(name) = unoffered_name(wire)
+                {
+                    self.names.insert(wire.to_owned(), name.to_owned());
+                }
                 // Report the failing field, not the block payload: thinking,
                 // tool input, and unknown names can contain private data.
                 let problem = match block["type"].as_str() {
