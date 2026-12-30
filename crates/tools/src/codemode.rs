@@ -848,6 +848,12 @@ impl Codemode {
                                     // code to retry it, so return the display
                                     // text with a note instead.
                                     Err(error) => {
+                                        // Code written for a dict now fails
+                                        // on a string; say why in the report.
+                                        salvage.text.push(format!(
+                                            "{}: {name} returned a string, not structured data: {error}",
+                                            audit.len()
+                                        ));
                                         ExtFunctionResult::Return(MontyObject::string(format!(
                                             "{}\n[structured result not returned: {error}; this is the display text]",
                                             output.content

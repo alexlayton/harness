@@ -3,12 +3,13 @@ use super::{Concurrency, Tool, ToolOutput, ToolPrompt, ToolSpec};
 use async_trait::async_trait;
 use llm::ToolDefinition;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tree_sitter::{Language, Node, Parser};
 
-/// Source outline tool. Files are opened through the workspace capability.
+/// Source outline tool. Workspace files are opened through the workspace
+/// capability; other absolute paths are opened directly, as `read` does.
 pub struct OutlineTool {
     fs: Arc<WorkspaceFs>,
 }
@@ -234,8 +235,8 @@ impl Tool for OutlineTool {
         ToolSpec {
             definition: ToolDefinition {
                 name: "outline".into(),
-                description: "Outline declarations and signatures in a workspace source file. Each entry gives a 1-indexed starting line and a line count, usable as read offset and limit. Long signatures and large outlines are marked when truncated. Supports Rust (.rs), Python (.py), Swift (.swift), Go (.go), C (.c, .h), C++ (.cc, .cpp, .cxx, .hpp, .hh, .hxx), JavaScript (.js, .jsx, .mjs, .cjs), and TypeScript (.ts, .tsx, .mts, .cts).".into(),
-                parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Source file path relative to the workspace"},"filter":{"type":"string","description":"Optional case-insensitive text to match in declaration signatures"}},"required":["path"],"additionalProperties":false}),
+                description: "Outline declarations and signatures in a source file. Each entry gives a 1-indexed starting line and a line count, usable as read offset and limit. Long signatures and large outlines are marked when truncated. Supports Rust (.rs), Python (.py), Swift (.swift), Go (.go), C (.c, .h), C++ (.cc, .cpp, .cxx, .hpp, .hh, .hxx), JavaScript (.js, .jsx, .mjs, .cjs), and TypeScript (.ts, .tsx, .mts, .cts).".into(),
+                parameters: json!({"type":"object","properties":{"path":{"type":"string","description":"Source file path relative to the workspace, or absolute path (allowed outside the workspace)"},"filter":{"type":"string","description":"Optional case-insensitive text to match in declaration signatures"}},"required":["path"],"additionalProperties":false}),
             },
             prompt: ToolPrompt::new("Outline source files", ["Use outline first for large supported source files to locate declarations; use filter to narrow results and read with offset and limit for implementation details."]),
         }
@@ -256,24 +257,30 @@ impl Tool for OutlineTool {
         let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let path = path.as_str();
             let lang = language(path).ok_or("unsupported source extension")?;
-            let relative = if PathBuf::from(path).is_absolute() {
-                PathBuf::from(path)
+            let expanded = super::skills::expand_tilde(Path::new(path));
+            // `None` marks a file outside the workspace. The shell can print
+            // it anyway, so rejecting it only cost the model a wasted call.
+            let components = if expanded.is_absolute() {
+                expanded
                     .strip_prefix(fs.root())
-                    .map_err(|_| "outside workspace")?
-                    .to_string_lossy()
-                    .into_owned()
+                    .ok()
+                    .map(|relative| split_relative(&relative.to_string_lossy()))
             } else {
-                path.to_owned()
-            };
-            let components = split_relative(&relative).map_err(|e| e.to_string())?;
+                Some(split_relative(path))
+            }
+            .transpose()
+            .map_err(|e| e.to_string())?;
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
             #[cfg(unix)]
             let source = {
                 use std::io::Read;
-                let fd = super::vfs::unix::open_file_relative(&fs, &components)
-                    .map_err(|e| e.to_string())?;
+                let fd = match &components {
+                    Some(components) => super::vfs::unix::open_file_relative(&fs, components)
+                        .map_err(|e| e.to_string())?,
+                    None => super::read::open_external(&expanded)?,
+                };
                 let file = std::fs::File::from(fd);
                 let mut bytes = Vec::new();
                 file.take(1024 * 1024 + 1)
@@ -314,6 +321,38 @@ impl Tool for OutlineTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn absolute_paths_outside_the_workspace_are_outlined() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("in.rs"), "fn inside() {}\n").unwrap();
+        let file = outside.path().join("out.rs");
+        std::fs::write(&file, "fn external() {}\n").unwrap();
+        std::fs::create_dir(outside.path().join("dir.rs")).unwrap();
+        let fs = Arc::new(WorkspaceFs::open_root(workspace.path()).unwrap());
+        let inside = fs.root().join("in.rs");
+        let tool = OutlineTool::new(fs);
+        for (path, is_error, expected) in [
+            ("in.rs".into(), false, "fn inside()"),
+            (inside.to_string_lossy().into_owned(), false, "fn inside()"),
+            (file.to_string_lossy().into_owned(), false, "fn external()"),
+            // Only a regular file, and only by absolute path.
+            (
+                outside.path().join("dir.rs").to_string_lossy().into_owned(),
+                true,
+                "cannot read file",
+            ),
+            ("../out.rs".into(), true, ""),
+        ] {
+            let output = tool
+                .execute(json!({ "path": path }), CancellationToken::new())
+                .await;
+            assert_eq!(output.is_error, is_error, "{path}: {}", output.content);
+            assert!(output.content.contains(expected), "{}", output.content);
+        }
+    }
 
     #[test]
     fn entry_limit_is_reported_only_when_more_declarations_exist() {

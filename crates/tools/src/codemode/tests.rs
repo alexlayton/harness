@@ -46,6 +46,65 @@ impl Tool for Echo {
     }
 }
 
+/// Returns a structured object with a `payload` of the given size, and only a
+/// short display text, as an MCP server may.
+struct Sized(usize);
+
+#[async_trait]
+impl Tool for Sized {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            definition: ToolDefinition {
+                name: "sized".into(),
+                description: "Return a payload".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            },
+            prompt: ToolPrompt::new("Payload", ["Call it"]),
+        }
+    }
+
+    async fn execute(&self, args: Value, cancel: CancellationToken) -> ToolOutput {
+        self.execute_structured(args, cancel).await.0
+    }
+
+    async fn execute_structured(
+        &self,
+        _args: Value,
+        _cancel: CancellationToken,
+    ) -> (ToolOutput, Option<Value>) {
+        let output = ToolOutput {
+            content: "display".into(),
+            summary: "sized".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        (output, Some(json!({"payload": "x".repeat(self.0)})))
+    }
+}
+
+#[tokio::test]
+async fn structured_results_stay_objects_up_to_the_value_limit() {
+    for (size, fits) in [(40 * 1024, true), (MAX_VALUE_BYTES, false)] {
+        let mut registry = ToolRegistry::new(vec![Box::new(Sized(size))]);
+        registry.enable_codemode(&[]).unwrap();
+        let output = registry
+            .execute(
+                "codemode",
+                snippet("len(tools['sized']()['payload'])"),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(output.is_error, !fits, "{}", output.content);
+        let expected = if fits {
+            format!("Result: {size}")
+        } else {
+            "sized returned a string, not structured data: structured tool result exceeds 50 KiB"
+                .into()
+        };
+        assert!(output.content.contains(&expected), "{}", output.content);
+    }
+}
+
 fn registry(name: &'static str) -> (ToolRegistry, Arc<Mutex<Vec<Value>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut registry = ToolRegistry::new(vec![Box::new(Echo {

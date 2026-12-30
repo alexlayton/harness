@@ -2,7 +2,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("http {status}: {body}")]
+    #[error("http {status}: {}", credits_required(body).as_deref().unwrap_or(body))]
     Http {
         status: u16,
         body: String,
@@ -47,7 +47,11 @@ impl LlmError {
             // consumed stream, and the agent's mid-stream recovery relies on
             // this classification to re-stream automatically.
             Self::Network(_) | Self::StreamInterrupted(_) => true,
-            Self::Http { status, .. } => *status == 429 || (500..=599).contains(status),
+            // Missing credits are reported as a 429 too, but only a purchase
+            // or a different model fixes them; waiting never does.
+            Self::Http { status, body, .. } => {
+                (*status == 429 && credits_required(body).is_none()) || (500..=599).contains(status)
+            }
             Self::Auth(_) | Self::Stream(_) | Self::Parse(_) => false,
         }
     }
@@ -132,6 +136,20 @@ impl LlmError {
     }
 }
 
+/// The provider's own message when an error body reports that the account needs
+/// credits for the model (Anthropic's `credits_required`). The rest of that
+/// body is billing metadata, which would bury the one actionable sentence.
+fn credits_required(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = &body["error"];
+    (error["details"]["error_code"] == "credits_required").then(|| {
+        error["message"]
+            .as_str()
+            .unwrap_or("Usage credits are required for this model.")
+            .to_owned()
+    })
+}
+
 /// Keep provider error bodies useful without allowing a proxy to fill the TUI or
 /// a log file with an unbounded response.  The result always satisfies
 /// `len() <= max_bytes` (or is empty when even the ellipsis cannot fit):
@@ -193,6 +211,25 @@ mod tests {
         assert!(LlmError::http(429, "rate limited").is_retryable());
         assert!(LlmError::http(500, "server error").is_retryable());
         assert!(!LlmError::http(401, "unauthorized").is_retryable());
+    }
+
+    #[test]
+    fn missing_credits_are_permanent_and_shown_briefly() {
+        let error = LlmError::http(
+            429,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","can_user_purchase_credits":true}}}"#,
+        );
+        assert!(!error.is_retryable());
+        assert_eq!(
+            error.to_string(),
+            "http 429: Usage credits are required for this model."
+        );
+        // An ordinary rate limit keeps its body and stays retryable.
+        let body =
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"Try again later."}}"#;
+        let error = LlmError::http(429, body);
+        assert!(error.is_retryable());
+        assert_eq!(error.to_string(), format!("http 429: {body}"));
     }
 
     #[test]

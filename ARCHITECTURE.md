@@ -176,7 +176,7 @@ provider history. See `crates/tools/src/codemode.rs`,
 `crates/agent/src/codemode.rs`, and the tool-dispatch hooks.
 
 Dedicated path tools confine writes to the workspace and reject lexical or
-symlink escapes. `read` accepts absolute paths outside the workspace (a plain
+symlink escapes. `read` and `outline` accept absolute paths outside the workspace (a plain
 open plus a regular-file check, under the same text/line/byte limits), because
 the shell was never a sandbox and rejecting the read only pushed the model to
 `cat` the same file through `bash`. The shell is not a sandbox and can access anything available
@@ -204,10 +204,10 @@ exclusive. Limits: 15-second initialization/discovery and catalogue deadlines,
 stdio frame and HTTP SSE event is capped at 1 MiB before rmcp deserialization;
 at most 256 tools and 512 KiB of aggregate definitions per server; schemas
 bounded by depth, node count, and
-string/total size; output compacted and capped at 20 KiB. Structured JSON up to
-that limit is retained separately for codemode callbacks, with the server's
-optional output schema. Oversized structured values fall back to bounded display
-text. Tool-list changes require a new connection, and MCP tools are not passed
+string/total size; output compacted and capped at 20 KiB. Structured JSON
+is retained separately for codemode callbacks, with the server's
+optional output schema. Codemode returns values over 50 KiB as bounded display
+text with a note. Tool-list changes require a new connection, and MCP tools are not passed
 to subagents.
 
 The subagent schema lives in `tools`, while its runner lives in `agent` to

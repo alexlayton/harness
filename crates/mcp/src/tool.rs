@@ -1,5 +1,5 @@
 use crate::MCP_CALL_TIMEOUT;
-use crate::output::{MAX_OUTPUT_BYTES, extract_images, flatten};
+use crate::output::{extract_images, flatten};
 use crate::{McpError, normalized_tool_name};
 use async_trait::async_trait;
 use llm::ToolDefinition;
@@ -428,13 +428,11 @@ fn execution_output(result: CallToolResult, summary: String) -> (ToolOutput, Opt
         summary,
         images,
     };
-    let structured = result.structured_content.filter(|value| {
-        // Check compact JSON size with a fixed sink. Oversized values are
-        // discarded whole, never truncated or reconstructed from display text.
-        let mut buffer = [0u8; MAX_OUTPUT_BYTES];
-        serde_json::to_writer(&mut buffer[..], value).is_ok()
-    });
-    (output, structured)
+    // Codemode alone consumes this value and enforces its own size limit, with
+    // a note when it falls back to text. Applying the smaller display limit
+    // here silently turned mid-sized objects into strings. The transport's
+    // frame cap already bounds the value.
+    (output, result.structured_content)
 }
 
 pub(crate) fn truncate(value: &str, maximum: usize) -> String {
@@ -451,6 +449,7 @@ pub(crate) fn truncate(value: &str, maximum: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::MAX_OUTPUT_BYTES;
     use std::borrow::Cow;
     use std::sync::Arc;
 
@@ -462,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_results_preserve_json_and_errors_within_output_limit() {
+    fn structured_results_preserve_json_and_errors_beyond_the_display_limit() {
         let structured = serde_json::json!({
             "nested": {"answer": 42, "missing": null},
             "items": [true, "é", 1.5]
@@ -478,19 +477,14 @@ mod tests {
         assert_eq!(output.summary, "server:tool");
         assert!(output.is_error);
 
-        // Include JSON quotes and escaping in the byte budget.
-        for (payload, retained) in [
-            ("x".repeat(MAX_OUTPUT_BYTES - 2), true),
-            ("x".repeat(MAX_OUTPUT_BYTES - 1), false),
-            ("\"".repeat(MAX_OUTPUT_BYTES / 2), false),
-        ] {
-            let mut result = CallToolResult::error(Vec::new());
-            result.structured_content = Some(Value::String(payload));
-            let (output, value) = execution_output(result, "server:tool".into());
-            assert_eq!(value.is_some(), retained);
-            assert!(output.is_error);
-            assert!(output.content.len() <= MAX_OUTPUT_BYTES);
-        }
+        // Only the display text is cut to the output limit.
+        let large = Value::String("x".repeat(MAX_OUTPUT_BYTES * 2));
+        let mut result = CallToolResult::error(Vec::new());
+        result.structured_content = Some(large.clone());
+        let (output, value) = execution_output(result, "server:tool".into());
+        assert_eq!(value, Some(large));
+        assert!(output.is_error);
+        assert!(output.content.len() <= MAX_OUTPUT_BYTES);
     }
 
     #[test]

@@ -298,18 +298,62 @@ fn exact_wire_names_take_precedence_over_original_name_aliases() {
 }
 
 #[test]
-fn name_aliases_do_not_expose_folded_or_unregistered_tools() {
+fn unoffered_tool_calls_complete_and_replay_under_their_own_name() {
     let mut req = request();
     req.tools[0].name = "codemode".into();
-    req.tools[0].description = "Available functions: read, write, python".into();
-    for name in [
-        "read",
-        "_read",
-        "write",
-        "_write",
-        "python",
-        "_python",
-        "__codemode",
+    for (wire, expected) in [
+        ("read", "read"),
+        ("_read", "read"),
+        ("_mcp__safari__click", "mcp__safari__click"),
+        // Must not resolve to the offered `codemode`.
+        ("__codemode", "_codemode"),
+    ] {
+        let mut parser = SubscriptionParser::new(&req);
+        start(&mut parser);
+        block(&mut parser, 0, json!({"type":"text","text":"kept"}));
+        block(
+            &mut parser,
+            1,
+            json!({"type":"tool_use","id":"c","name":wire,"input":{}}),
+        );
+        let events = feed(&mut parser, json!({"type":"message_stop"})).unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event, StreamEvent::ToolCallComplete(call) if call.name == expected
+        )));
+        // The signed history sent back must carry the wire prefix again.
+        let data = events
+            .into_iter()
+            .find_map(|event| match event {
+                StreamEvent::OpaqueState { data, .. } => Some(data),
+                _ => None,
+            })
+            .unwrap();
+        let mut next = req.clone();
+        next.messages.push(Message {
+            role: Role::Assistant,
+            content: vec![Content::Opaque {
+                provider: TAG.into(),
+                data,
+            }],
+        });
+        let body: Value = serde_json::from_slice(&serialize(&next).unwrap()).unwrap();
+        let replayed = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(replayed["content"][1]["name"], format!("_{expected}"));
+    }
+}
+
+#[test]
+fn unreplayable_names_and_calls_without_offered_tools_are_rejected() {
+    let mut toolless = request();
+    toolless.tools.clear();
+    let long = "x".repeat(128);
+    for (req, name) in [
+        (request(), ""),
+        (request(), "_"),
+        (request(), "bad name"),
+        (request(), "bad\u{1b}[2J"),
+        (request(), long.as_str()),
+        (toolless, "read"),
     ] {
         let mut parser = SubscriptionParser::new(&req);
         start(&mut parser);
@@ -334,7 +378,7 @@ fn malformed_and_truncated_streams_never_release_tools() {
     for payload in [
         json!({}),
         json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}),
-        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"unregistered","input":{}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c","name":"not a tool","input":{}}}),
         json!({"type":"content_block_stop","index":0}),
     ] {
         let mut p = SubscriptionParser::new(&req);
@@ -374,7 +418,7 @@ fn malformed_and_truncated_streams_never_release_tools() {
 fn invalid_block_diagnostics_identify_fields_without_exposing_payloads() {
     for (block, expected) in [
         (
-            json!({"type":"tool_use","id":"c","name":"private-name","input":{}}),
+            json!({"type":"tool_use","id":"c","name":"private-name!","input":{}}),
             "tool block name is not registered",
         ),
         (

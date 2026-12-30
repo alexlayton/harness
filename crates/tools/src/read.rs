@@ -268,7 +268,7 @@ async fn open_target(
 /// opens with `O_NONBLOCK` so a FIFO can never stall the executor, then
 /// refuses anything that is not a regular file via `fstat` on the open
 /// handle. Errors name only the failure, never the file contents.
-fn open_external(path: &Path) -> Result<std::os::fd::OwnedFd, String> {
+pub(crate) fn open_external(path: &Path) -> Result<std::os::fd::OwnedFd, String> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
         path,
