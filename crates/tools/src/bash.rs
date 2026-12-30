@@ -314,10 +314,20 @@ impl Tool for BashTool {
         let mut child = match command_builder.spawn() {
             Ok(child) => child,
             Err(io_error) => {
-                return error(
-                    &format!("bash: {}", first_line(&command)),
-                    &format!("failed to start shell: {io_error}"),
-                );
+                // A missing working directory fails the spawn with the same
+                // bare "No such file or directory" as a missing shell. Name
+                // the directory, or the model retries the command in vain.
+                let run_dir = run_dir.as_deref().unwrap_or(&cwd);
+                let message = if run_dir.is_dir() {
+                    format!("failed to start shell: {io_error}")
+                } else {
+                    format!(
+                        "working directory {} no longer exists (moved or deleted?); \
+                         pass an existing absolute path as dir",
+                        run_dir.display()
+                    )
+                };
+                return error(&format!("bash: {}", first_line(&command)), &message);
             }
         };
         // The shell's pid is the process-group leader (process_group(0)),
@@ -1011,6 +1021,32 @@ mod tests {
         );
         assert!(!directory.path().join("cwd-marker").exists());
         assert!(output.summary.contains("(in src)"));
+    }
+
+    #[tokio::test]
+    async fn deleted_workspace_is_named_and_absolute_dir_still_works() {
+        let parent = tempfile::tempdir().unwrap();
+        let workspace = parent.path().join("renamed-away");
+        std::fs::create_dir(&workspace).unwrap();
+        let tool = BashTool::with_workspace_root(&workspace);
+        std::fs::remove_dir(&workspace).unwrap();
+        let output = tool
+            .execute(json!({"command": "echo ok"}), CancellationToken::new())
+            .await;
+        assert!(output.is_error);
+        assert!(
+            output.content.contains("renamed-away no longer exists"),
+            "{}",
+            output.content
+        );
+        // The message's advice must hold.
+        let output = tool
+            .execute(
+                json!({"command": "echo ok", "dir": parent.path().to_string_lossy()}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!output.is_error, "{}", output.content);
     }
 
     #[tokio::test]
